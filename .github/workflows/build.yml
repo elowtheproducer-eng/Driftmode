@@ -1,0 +1,86 @@
+name: DriftMode CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  native-host:
+    name: Native Host (CMake + Malloc Trap + CTest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure host CMake with malloc trap
+        run: |
+          rm -rf build-host
+          cmake -S app/src/main/cpp -B build-host \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DDM_HOST_BUILD=ON \
+            -DDM_MALLOC_TRAP=ON
+      - name: Build native host tests
+        run: cmake --build build-host -j$(nproc)
+      - name: Run CTest
+        run: ctest --test-dir build-host --output-on-failure | tee build-host/ctest.log
+      - name: Upload native host test log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-host-reports
+          path: build-host/ctest.log
+          if-no-files-found: warn
+
+  jvm-tests:
+    name: JVM Unit Tests (DriftEngine + Auth + InputGate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Run JVM unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon
+      - name: Upload JVM test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jvm-test-reports
+          path: |
+            app/build/reports/tests
+            app/build/test-results
+          if-no-files-found: warn
+
+  apk:
+    name: Build Debug APK
+    runs-on: ubuntu-latest
+    needs: [native-host, jvm-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: ''
+      - name: Install Android SDK 36 & NDK
+        run: sdkmanager "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Assemble Debug APK
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: driftmode-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error

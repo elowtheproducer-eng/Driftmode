@@ -187,7 +187,7 @@ class MainActivity : ComponentActivity() {
         sessionStatus = "Requesting Microsoft device code..."
         Thread {
             runCatching {
-                val prompt = auth.requestDeviceCode()
+                val prompt = auth.beginDeviceCodeSignIn(activityContext = null, openBrowser = false)
                 runOnUiThread {
                     if (signInGeneration.get() != myGen) return@runOnUiThread
                     devicePrompt = prompt
@@ -202,12 +202,12 @@ class MainActivity : ComponentActivity() {
                 while (!finished && System.currentTimeMillis() < deadline && signInGeneration.get() == myGen) {
                     Thread.sleep(intervalMs)
                     if (signInGeneration.get() != myGen) return@runCatching
-                    when (val res = auth.pollDeviceCodeOnce(prompt.deviceCode)) {
+                    when (val res = auth.pollDeviceCodeStep(prompt.deviceCode)) {
                         is DeviceCodePollStatus.Pending -> Unit
                         is DeviceCodePollStatus.SlowDown -> Thread.sleep(3000L)
                         is DeviceCodePollStatus.Authorized -> {
                             finished = true
-                            auth.exchangeAllXboxTokens(res.msaToken)
+                            // pollDeviceCodeStep already stored the MSA tokens and did the Xbox exchange
                             runOnUiThread {
                                 if (signInGeneration.get() != myGen) return@runOnUiThread
                                 deviceCode = null
@@ -247,8 +247,8 @@ class MainActivity : ComponentActivity() {
         sessionStatus = "Exchanging Xbox tokens..."
         Thread {
             runCatching {
-                val msa = auth.completeRedirectSignIn(redirectUri)
-                auth.exchangeAllXboxTokens(msa)
+                val (ok, message) = auth.handleRedirectUriWithMessage(redirectUri)
+                if (!ok) error(message)
                 runOnUiThread {
                     if (signInGeneration.get() != myGen) return@runOnUiThread
                     busy = false

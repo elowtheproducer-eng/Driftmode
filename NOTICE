@@ -1,0 +1,32 @@
+GYROSTREAM — Notices & Attributions
+====================================
+
+GYROSTREAM is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+See LICENSE for the full license text.
+
+Third-Party Attributions
+------------------------
+
+1. XStreaming (https://github.com/Geocld/XStreaming)
+   Author: Geocld
+   License: AGPL-3.0
+   Adapted concepts and code in GYROSTREAM:
+   - app/src/main/java/com/gyrostream/stream/DecoderKeys.kt
+     (MediaTek vendor.mtk.vdec.* and low-latency MediaFormat key list,
+      adapted from XStreaming android/app/src/main/java/com/xstreaming/webrtc/LowLatencyVideoDecoder.java)
+   - app/src/main/java/com/gyrostream/stream/StreamSession.kt
+     (1440p/1080p-HQ session start osName="tizen" & X-MS-Device-Info payload,
+      adapted from XStreaming src/xCloud/index.ts)
+   - app/src/main/java/com/gyrostream/auth/XboxAuth.kt
+     (MSA/XAL/Xbox Live/XSTS token exchange flow, adapted from XStreaming src/xal/)
+
+2. xbox-xcloud-player (https://github.com/unknownskl/xbox-xcloud-player)
+   Author: unknownskl
+   License: MIT
+   Adapted protocol structures in GYROSTREAM:
+   - app/src/main/java/com/gyrostream/input/InputChannel.kt
+     (Xbox gamepad report binary framing, button bitmasks, ClientMetadata & Vibration/ServerMetadata parsing,
+      adapted from src/channel/input/packet.ts and src/channel/input.ts)
+   - app/src/main/java/com/gyrostream/stream/ControlChannel.kt
+     (controlV1 authorizationRequest, gamepadChanged, videoKeyframeRequested JSON messages,
+      adapted from src/channel/control.ts)

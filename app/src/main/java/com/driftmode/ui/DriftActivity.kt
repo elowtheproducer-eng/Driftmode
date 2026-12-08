@@ -1,0 +1,204 @@
+package com.driftmode.ui
+
+import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
+import com.driftmode.audio.CenterClickAudio
+import com.driftmode.auth.XboxAuth
+import com.driftmode.input.DriftEngine
+import com.driftmode.input.DriftInputLoop
+import com.driftmode.input.DriftTelemetry
+import com.driftmode.input.InputChannel
+import com.driftmode.input.PhysicalPad
+import com.driftmode.input.WebRtcInputTransportSink
+import com.driftmode.latency.OsHints
+import com.driftmode.settings.DriftSettings
+import com.driftmode.settings.ResolutionTier
+import com.driftmode.stream.HomeConsoleSource
+import com.driftmode.stream.PeerManager
+import com.driftmode.stream.StreamSession
+import com.driftmode.util.Diag
+
+class DriftActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_CONSOLE_ID = "console_id"
+        const val EXTRA_CONSOLE_NAME = "console_name"
+        const val EXTRA_SESSION_HOST = "session_host"
+        const val EXTRA_SESSION_PATH = "session_path"
+        const val EXTRA_ACTIVE_TIER = "active_tier"
+        const val EXTRA_PRACTICE_MODE = "practice_mode"
+    }
+
+    private lateinit var osHints: OsHints
+    private lateinit var clickAudio: CenterClickAudio
+    private lateinit var driftEngine: DriftEngine
+    private lateinit var telemetry: DriftTelemetry
+    private lateinit var physicalPad: PhysicalPad
+    private lateinit var inputLoop: DriftInputLoop
+
+    @Volatile private var inputChannel: InputChannel? = null
+    private var peerManager: PeerManager? = null
+
+    private var linkStatus by mutableStateOf("Connecting...")
+    private var rttMs by mutableFloatStateOf(0f)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        DriftSettings.init(this)
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val lp = window.attributes
+        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        window.attributes = lp
+
+        osHints = OsHints(this)
+        osHints.applyAll()
+
+        clickAudio = CenterClickAudio().apply { init() }
+        driftEngine = DriftEngine()
+        telemetry = DriftTelemetry()
+        physicalPad = PhysicalPad(
+            snapKeyCodeProvider = { DriftSettings.tuning.snapButton.keyCode },
+            onSnapTriggered = { driftEngine.requestSnap() }
+        )
+        inputLoop = DriftInputLoop(
+            physicalPad = physicalPad,
+            driftEngine = driftEngine,
+            telemetry = telemetry,
+            clickAudio = clickAudio,
+            inputChannelProvider = { inputChannel }
+        )
+
+        val practiceMode = intent.getBooleanExtra(EXTRA_PRACTICE_MODE, false)
+        if (practiceMode) {
+            linkStatus = "PRACTICE"
+        } else {
+            startXboxWebRtcSession()
+        }
+
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                leaveDriftMode()
+            }
+        })
+
+        setContent {
+            val colorScheme = darkColorScheme(
+                primary = Color(0xFF35D099),
+                background = Color(0xFF07090D),
+                surface = Color(0xFF131820),
+                surfaceVariant = Color(0xFF1C232E)
+            )
+            MaterialTheme(colorScheme = colorScheme) {
+                DriftOverlayScreen(
+                    telemetry = telemetry,
+                    linkStatus = linkStatus,
+                    rttMs = rttMs,
+                    practiceMode = practiceMode,
+                    onSnapTouch = { driftEngine.requestSnap() },
+                    onLeave = { leaveDriftMode() }
+                )
+            }
+        }
+
+        hideSystemBars()
+        inputLoop.start()
+    }
+
+    private fun startXboxWebRtcSession() {
+        val consoleId = intent.getStringExtra(EXTRA_CONSOLE_ID).orEmpty()
+        val consoleName = intent.getStringExtra(EXTRA_CONSOLE_NAME) ?: "Xbox"
+        val host = intent.getStringExtra(EXTRA_SESSION_HOST).orEmpty()
+        val path = intent.getStringExtra(EXTRA_SESSION_PATH).orEmpty()
+        val tierName = intent.getStringExtra(EXTRA_ACTIVE_TIER) ?: ResolutionTier.P720.name
+        val tier = runCatching { ResolutionTier.valueOf(tierName) }.getOrDefault(ResolutionTier.P720)
+
+        val auth = XboxAuth(this)
+        val session = StreamSession(auth).apply {
+            if (host.isNotBlank() && path.isNotBlank()) {
+                restoreExistingSession(host, path, tier)
+            }
+        }
+        val source = HomeConsoleSource(consoleId, consoleName, session, wakeBeforePlay = false)
+
+        val pm = PeerManager(
+            context = this,
+            onInputChannelReady = { dc ->
+                inputChannel = InputChannel(WebRtcInputTransportSink(dc))
+            },
+            onStatusChanged = { msg ->
+                runOnUiThread { linkStatus = msg }
+            },
+            onError = { err ->
+                Diag.log("PeerManager error: $err")
+                runOnUiThread { linkStatus = err }
+            },
+            onHandshakeCompleted = {
+                runOnUiThread { linkStatus = "Xbox Live" }
+            },
+            onRttUpdated = { rtt ->
+                runOnUiThread { rttMs = rtt }
+            }
+        )
+        peerManager = pm
+        Thread {
+            runCatching { pm.start(source, session.keepAlivePulseSeconds) }
+                .onFailure {
+                    Diag.log("PeerManager start failed: ${it.message}")
+                    runOnUiThread { linkStatus = "Start failed: ${it.message}" }
+                }
+        }.start()
+    }
+
+    private fun hideSystemBars() {
+        window.insetsController?.let { ctrl ->
+            ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (physicalPad.onKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (physicalPad.onGenericMotionEvent(ev)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    private fun leaveDriftMode() {
+        inputLoop.stop()
+        peerManager?.releaseFactory()
+        peerManager = null
+        osHints.release()
+        clickAudio.release()
+        finish()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        inputLoop.stop()
+        peerManager?.releaseFactory()
+        peerManager = null
+        osHints.release()
+        clickAudio.release()
+    }
+}

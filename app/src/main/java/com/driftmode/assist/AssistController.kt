@@ -129,6 +129,7 @@ class AssistController {
     private var lagging = false
     private var stickSmooth = 0f
     private var transHold = 0f
+    private var transTargetBeta = 0f
 
     // Adaptive loop monitor state
     private var prevErr = 0f
@@ -148,7 +149,7 @@ class AssistController {
         ovr = 1f; ovrHold = 0f; deflectArmed = true
         uLp = 0f; uInit = false
         lagging = true
-        stickSmooth = 0f; transHold = 0f
+        stickSmooth = 0f; transHold = 0f; transTargetBeta = 0f
         prevErr = 0f; oscScore = 0f; lagScore = 0f
     }
 
@@ -156,6 +157,7 @@ class AssistController {
     fun requestSnap() {
         targetBeta = 0f
         transHold = 0f
+        transTargetBeta = 0f
     }
 
     /**
@@ -217,6 +219,7 @@ class AssistController {
             dwell = 0f
             targetBeta = 0f
             transHold = 0f
+            transTargetBeta = 0f
         } else if (!latched) {
             if (absBeta > enter) {
                 dwell += dt
@@ -230,9 +233,14 @@ class AssistController {
             transHold = 0f
         }
 
-        // On fresh latch, capture current drift angle instead of starting from 0
+        // On fresh latch, keep pending switchback target if we just crossed 0° onto it; otherwise capture live beta
         if (!wasLatched && latched) {
-            targetBeta = beta.coerceIn(-betaMax, betaMax)
+            if (abs(transTargetBeta) > enter && transTargetBeta * beta > 0f) {
+                targetBeta = transTargetBeta.coerceIn(-betaMax, betaMax)
+            } else {
+                targetBeta = beta.coerceIn(-betaMax, betaMax)
+            }
+            transTargetBeta = 0f
             transHold = 0f
         }
 
@@ -246,7 +254,7 @@ class AssistController {
         engagement = a
 
         // ---- user override: a flick, or crossing 85% deflection, pulls the assist back for transitions ----
-        var trigger = flick
+        var trigger = flick && abs(stick) >= 0.55f
         if (abs(stick) > DEFLECT_TRIGGER) {
             if (deflectArmed) {
                 trigger = true
@@ -274,41 +282,48 @@ class AssistController {
         if (tuning.assistStyle == AssistStyle.ANGLE_HOLD && valid) {
             if (latched) {
                 val driftSign = if (beta >= 0f) 1f else -1f
-                // Ensure target stays on the active drift side unless transitioning
-                if (targetBeta * driftSign < 0f && transHold <= TRANSITION_HOLD_S) {
-                    targetBeta = beta.coerceIn(-betaMax, betaMax)
-                }
-                val stickSigned = stickSmooth * driftSign // >0 = countersteering, <0 = steering into corner
-                if (stickSigned < -0.05f) {
-                    // Steering INTO the corner: raw-deepen target angle from current angle toward betaMax
-                    transHold = 0f
-                    val baseMag = max(abs(targetBeta), absBeta).coerceIn(enter, betaMax)
-                    val rawMag = (baseMag + (betaMax - baseMag) * abs(stickSmooth)).coerceIn(enter, betaMax)
-                    val desired = driftSign * rawMag
-                    targetBeta += alpha(dt, 10f) * (desired - targetBeta)
-                } else if (stickSigned > 0.05f) {
-                    // Countersteering (tap-tap-tap or hold)
-                    if (abs(stick) >= TRANSITION_STICK_THRESH || absBeta < TRANSITION_BETA_RAD) {
-                        transHold += dt
-                    } else {
-                        transHold = (transHold - dt * 2f).coerceAtLeast(0f)
-                    }
-                    if (transHold > TRANSITION_HOLD_S) {
-                        // Sustained strong opposite hold -> deliberate switchback transition across 0°
-                        transitioning = true
-                        val desired = -driftSign * abs(stickSmooth) * betaMax
-                        targetBeta += alpha(dt, 6f) * (desired - targetBeta)
-                    } else {
-                        // Normal / tap-tap-tap countersteer: gently trim targetBeta shallower without spiraling to 0°
-                        val curMag = abs(targetBeta).coerceIn(enter, betaMax)
-                        val trimmedMag = (curMag - (curMag - enter) * 0.45f * abs(stickSmooth) * dt).coerceIn(enter, betaMax)
-                        targetBeta = driftSign * trimmedMag
-                        csComplement = 0f // stick trims targetBeta; app has final say on wheel angle
-                    }
+                // If we already committed to a switchback (transTargetBeta on opposite side), finish crossing 0°
+                if (transTargetBeta * driftSign < -enter) {
+                    transitioning = true
+                    targetBeta = transTargetBeta
                 } else {
-                    // Stick centered -> hold latched angle on current drift side
-                    transHold = (transHold - dt * 2f).coerceAtLeast(0f)
-                    targetBeta = driftSign * abs(targetBeta).coerceIn(enter, betaMax)
+                    if (targetBeta * driftSign < 0f && transHold <= TRANSITION_HOLD_S) {
+                        targetBeta = beta.coerceIn(-betaMax, betaMax)
+                    }
+                    val stickSigned = stickSmooth * driftSign // >0 = countersteering, <0 = steering into corner
+                    if (stickSigned < -0.05f) {
+                        // Steering INTO the corner: raw-deepen target angle from current angle toward betaMax
+                        transHold = 0f
+                        transTargetBeta = 0f
+                        val baseMag = max(abs(targetBeta), absBeta).coerceIn(enter, betaMax)
+                        val rawMag = (baseMag + (betaMax - baseMag) * abs(stickSmooth)).coerceIn(enter, betaMax)
+                        val desired = driftSign * rawMag
+                        targetBeta += alpha(dt, 10f) * (desired - targetBeta)
+                    } else if (stickSigned > 0.05f) {
+                        // Countersteering (tap-tap-tap or hold)
+                        if (abs(stick) >= TRANSITION_STICK_THRESH || absBeta < TRANSITION_BETA_RAD) {
+                            transHold += dt
+                        } else {
+                            transHold = (transHold - dt * 2f).coerceAtLeast(0f)
+                        }
+                        if (transHold > TRANSITION_HOLD_S) {
+                            // Sustained strong opposite hold -> deliberate switchback transition across 0°
+                            transitioning = true
+                            val desired = -driftSign * abs(stickSmooth) * betaMax
+                            targetBeta += alpha(dt, 6f) * (desired - targetBeta)
+                            transTargetBeta = targetBeta
+                        } else {
+                            // Normal / tap-tap-tap countersteer: gently trim targetBeta shallower without spiraling to 0°
+                            val curMag = abs(targetBeta).coerceIn(enter, betaMax)
+                            val trimmedMag = (curMag - (curMag - enter) * 0.45f * abs(stickSmooth) * dt).coerceIn(enter, betaMax)
+                            targetBeta = driftSign * trimmedMag
+                            csComplement = 0f // stick trims targetBeta; app has final say on wheel angle
+                        }
+                    } else {
+                        // Stick centered -> hold latched angle on current drift side
+                        transHold = (transHold - dt * 2f).coerceAtLeast(0f)
+                        targetBeta = driftSign * abs(targetBeta).coerceIn(enter, betaMax)
+                    }
                 }
             } else {
                 // Pre-latch: raw stick sets target directly

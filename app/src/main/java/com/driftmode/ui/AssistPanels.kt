@@ -180,6 +180,7 @@ internal fun AssistSettingsSection(
     var showDebug by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
     var portText by remember(assist.telemetryPort) { mutableStateOf(assist.telemetryPort.toString()) }
+    var ipText by remember(assist.telemetryBindIp) { mutableStateOf(assist.telemetryBindIp) }
 
     Column(
         modifier = Modifier
@@ -262,9 +263,35 @@ internal fun AssistSettingsSection(
             Text(portProblem, color = Bad, fontSize = 11.sp)
         }
 
+        // Phone IP, typed by hand (what you put into the Xbox as Data Out IP). Empty = listen on every interface.
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Phone IP", color = Color.White, fontSize = 12.sp)
+            OutlinedTextField(
+                value = ipText,
+                onValueChange = { raw ->
+                    val v = raw.filter { c -> c.isDigit() || c == '.' }.take(15)
+                    ipText = v
+                    val ok = v.isEmpty() || Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(v)
+                    if (ok) onChange { it.copy(telemetryBindIp = v) }
+                },
+                singleLine = true,
+                enabled = enabled,
+                placeholder = { Text("empty = all", fontSize = 11.sp) },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (ipText.isNotEmpty() && !Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(ipText)) {
+            Text("Type the full address, like 192.168.1.50", color = Bad, fontSize = 11.sp)
+        }
+
         SettingToggle("Setup card (Xbox steps)", showSetup, true) { showSetup = it }
         if (showSetup) {
-            SetupCard(nets = nets, port = assist.telemetryPort, onRefreshIp = onRefreshIp)
+            SetupCard(port = assist.telemetryPort, manualIp = assist.telemetryBindIp)
         }
 
         SettingToggle("Debug screen", showDebug, true) { showDebug = it }
@@ -297,9 +324,8 @@ internal fun AssistSettingsSection(
 }
 
 @Composable
-private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () -> Unit) {
-    val best = nets.firstOrNull()
-    val ip = best?.ip
+private fun SetupCard(port: Int, manualIp: String) {
+    val ip = manualIp.ifEmpty { null }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -310,60 +336,14 @@ private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () 
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Text("Forza Horizon 6 setup", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Column(modifier = Modifier.weight(1f)) {
-                Mono(
-                    "Phone IP:  ${ip ?: "not found"}${if (best != null) "  (${best.kind.label}, ${best.iface})" else ""}",
-                    if (ip != null) Good else Bad
-                )
-                Mono("Port:      $port", Good)
-            }
-            OutlinedButton(
-                onClick = onRefreshIp,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-            ) { Text("Refresh", fontSize = 11.sp) }
-        }
-        if (nets.size > 1) {
-            Text("Other addresses on this phone:", color = Muted, fontSize = 11.sp)
-            for (n in nets.drop(1)) Mono("${n.iface}  ${n.ip}  (${n.kind.label})", Muted)
-        }
-        if (ip == null) {
-            Text(
-                "No usable address. Turn the phone hotspot on (or join Wi-Fi), then tap Refresh.",
-                color = Bad, fontSize = 11.sp
-            )
-        }
+        Mono("Phone IP:  ${ip ?: "not typed yet"}", if (ip != null) Good else Bad)
+        Mono("Port:      $port", Good)
         Text("1. On the Xbox open Settings > HUD and Gameplay.", color = Muted, fontSize = 11.sp)
         Text("2. Data Out: On.", color = Muted, fontSize = 11.sp)
-        Text("3. Data Out IP Address: ${ip ?: "the phone IP above"}.", color = Muted, fontSize = 11.sp)
+        Text("3. Data Out IP Address: ${ip ?: "the Phone IP you typed"}.", color = Muted, fontSize = 11.sp)
         Text("4. Data Out IP Port: $port.", color = Muted, fontSize = 11.sp)
         Text("5. Drive. The chip at the top should say LIVE.", color = Muted, fontSize = 11.sp)
-        val broadcastIp = best?.broadcast
-        if (broadcastIp != null) {
-            Text(
-                "Still nothing? Also try $broadcastIp as the Data Out IP Address. That is this network's " +
-                    "broadcast address: the phone receives it whatever its own address is. Check the " +
-                    "Xbox's own Gateway (Settings > General > Network settings > Advanced settings) " +
-                    "matches the Phone IP above.",
-                color = Muted, fontSize = 11.sp
-            )
-        }
-        if (best?.kind == NetInfo.Kind.HOTSPOT) {
-            Text(
-                "Hotspot setup: the Xbox is connected to this phone's hotspot, so the phone's hotspot " +
-                    "address above is the right one. No router settings needed, but Android can pick a new " +
-                    "hotspot address whenever the hotspot is switched off and on: if it changed, type the new " +
-                    "address into the Xbox again. Keep the hotspot on while you play.",
-                color = Color(0xFF2CC8E8), fontSize = 11.sp
-            )
-        } else if (best != null) {
-            Text(
-                "Phone and Xbox must be on the same network with no client isolation. Give the phone a " +
-                    "fixed IP (DHCP reservation in the router), otherwise the Xbox setting breaks when it changes. " +
-                    "If the Xbox is on this phone's hotspot instead, turn the hotspot on and tap Refresh.",
-                color = Color(0xFFFFB020), fontSize = 11.sp
-            )
-        }
+        Text("Both values are exactly what you typed. The app never picks an address or port on its own.", color = Muted, fontSize = 11.sp)
     }
 }
 

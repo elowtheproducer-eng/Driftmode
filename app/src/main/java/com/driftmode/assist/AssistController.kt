@@ -280,10 +280,11 @@ class AssistController {
                 }
                 val stickSigned = stickSmooth * driftSign // >0 = countersteering, <0 = steering into corner
                 if (stickSigned < -0.05f) {
-                    // Steering INTO the corner: raw-deepen target angle immediately
+                    // Steering INTO the corner: raw-deepen target angle from current angle toward betaMax
                     transHold = 0f
-                    val rawMag = (enter + abs(stickSmooth) * (betaMax - enter)).coerceIn(enter, betaMax)
-                    val desired = driftSign * max(abs(targetBeta), rawMag)
+                    val baseMag = max(abs(targetBeta), absBeta).coerceIn(enter, betaMax)
+                    val rawMag = (baseMag + (betaMax - baseMag) * abs(stickSmooth)).coerceIn(enter, betaMax)
+                    val desired = driftSign * rawMag
                     targetBeta += alpha(dt, 10f) * (desired - targetBeta)
                 } else if (stickSigned > 0.05f) {
                     // Countersteering (tap-tap-tap or hold)
@@ -298,10 +299,10 @@ class AssistController {
                         val desired = -driftSign * abs(stickSmooth) * betaMax
                         targetBeta += alpha(dt, 6f) * (desired - targetBeta)
                     } else {
-                        // Normal / tap-tap-tap countersteer: trim shallower on SAME side, never flip across 0°
-                        val trimMag = (absBeta * (1f - 0.55f * abs(stickSmooth))).coerceIn(enter, betaMax)
-                        val desired = driftSign * trimMag
-                        targetBeta += alpha(dt, 8f) * (desired - targetBeta)
+                        // Normal / tap-tap-tap countersteer: gently trim targetBeta shallower without spiraling to 0°
+                        val curMag = abs(targetBeta).coerceIn(enter, betaMax)
+                        val trimmedMag = (curMag - (curMag - enter) * 0.45f * abs(stickSmooth) * dt).coerceIn(enter, betaMax)
+                        targetBeta = driftSign * trimmedMag
                         csComplement = 0f // stick trims targetBeta; app has final say on wheel angle
                     }
                 } else {

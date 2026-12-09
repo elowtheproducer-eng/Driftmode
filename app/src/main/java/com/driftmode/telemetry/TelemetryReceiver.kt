@@ -8,6 +8,8 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.net.StandardProtocolFamily
+import java.nio.channels.DatagramChannel
 import java.util.concurrent.CopyOnWriteArrayList
 
 enum class ReceiverState { STOPPED, STARTING, LISTENING, ERROR }
@@ -219,12 +221,14 @@ class TelemetryReceiver {
         if (w != null) {
             w.alive = false
             runCatching { w.socket?.close() } // unblocks receive()
+            runCatching { w.channel?.close() }
         }
         val ps = probes.toList()
         probes.clear()
         for (pw in ps) {
             pw.alive = false
             runCatching { pw.socket?.close() }
+            runCatching { pw.channel?.close() }
         }
         for (pw in ps) {
             val t = pw.thread
@@ -363,18 +367,23 @@ class TelemetryReceiver {
         @Volatile var alive = true
         @Volatile var bound = false
         @Volatile var socket: DatagramSocket? = null
+        @Volatile var channel: DatagramChannel? = null
         @Volatile var thread: Thread? = null
 
         private fun running(): Boolean = alive && (owner == null || owner.alive)
 
         override fun run() {
             val sock: DatagramSocket = try {
-                val s = DatagramSocket(null)
+                // Real AF_INET socket. Plain DatagramSocket(null) is a dual-stack AF_INET6 socket on Android;
+                // IPv4 datagrams (the Xbox sends IPv4) then arrive as v4-mapped addresses, which is one more
+                // thing that can differ per vendor. An IPv4 channel removes that variable.
+                val ch = DatagramChannel.open(StandardProtocolFamily.INET)
+                channel = ch
+                val s = ch.socket()
                 socket = s
                 s.reuseAddress = true
                 runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                // explicit IPv4 wildcard: reachable on every interface incl. the hotspot (ap0 / swlan0)
-                s.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), workerPort))
+                s.bind(InetSocketAddress(workerPort)) // IPv4 wildcard: every interface incl. the hotspot
                 s.soTimeout = if (primary) SOCKET_TIMEOUT_MS else PROBE_TIMEOUT_MS
                 s
             } catch (e: Exception) {
@@ -383,6 +392,7 @@ class TelemetryReceiver {
                     state = ReceiverState.ERROR
                 }
                 runCatching { socket?.close() }
+                runCatching { channel?.close() }
                 return
             }
             if (!running()) {
@@ -391,7 +401,7 @@ class TelemetryReceiver {
             }
             bound = true
             if (primary) {
-                boundTo = "0.0.0.0:$workerPort"
+                boundTo = "0.0.0.0:$workerPort (IPv4)"
                 state = ReceiverState.LISTENING
                 startProbes(this)
             } else {
@@ -424,6 +434,7 @@ class TelemetryReceiver {
                 if (primary) rollWindow()
             }
             runCatching { sock.close() }
+            runCatching { channel?.close() }
         }
     }
 }

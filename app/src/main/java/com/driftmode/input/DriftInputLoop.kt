@@ -1,9 +1,17 @@
 package com.driftmode.input
 
 import android.os.Process
+import com.driftmode.assist.AssistController
+import com.driftmode.assist.AssistMode
+import com.driftmode.assist.AssistOutput
+import com.driftmode.assist.AssistTelemetry
+import com.driftmode.assist.SteerEstimator
+import com.driftmode.assist.StickShaper
+import com.driftmode.assist.TelemetryLogger
 import com.driftmode.audio.CenterClickAudio
 import com.driftmode.settings.DriftSettings
 import com.driftmode.settings.SteeringStick
+import com.driftmode.telemetry.TelemetryReceiver
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.LockSupport
 
@@ -18,7 +26,10 @@ class DriftInputLoop(
     private val driftEngine: DriftEngine,
     private val telemetry: DriftTelemetry,
     private val clickAudio: CenterClickAudio,
-    private val inputChannelProvider: () -> InputChannel? = { null }
+    private val inputChannelProvider: () -> InputChannel? = { null },
+    private val telemetryReceiver: TelemetryReceiver? = null,
+    private val assistTelemetry: AssistTelemetry = AssistTelemetry(),
+    private val telemetryLogger: TelemetryLogger? = null
 ) {
     private val running = AtomicBoolean(false)
     private var thread: Thread? = null
@@ -26,10 +37,17 @@ class DriftInputLoop(
     private val mergedState = GamepadState()
     private val sendLimiter = InputSendLimiter()
 
+    // Stage 2: Telemetry Drift Assist (second steering source, selected per tick by tuning.assist.mode)
+    private val stickShaper = StickShaper()
+    private val assistController = AssistController()
+    private val steerEstimator = SteerEstimator()
+    private var assistWasOn = false
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         sendLimiter.reset()
         driftEngine.reset()
+        assistWasOn = false
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             runLoop()
@@ -73,10 +91,43 @@ class DriftInputLoop(
                 SteeringStick.RIGHT_X -> physicalPad.rx
             }
 
-            driftEngine.tick(rawSteerX, dtSec, tuning)
-
-            if (tuning.clickEnabled && (driftEngine.crossedCenterThisTick || driftEngine.snapCompletedThisTick)) {
-                clickAudio.play(tuning.clickVolume)
+            val assistOn = tuning.assist.mode == AssistMode.ASSIST
+            val wheelForUi: Float
+            val steerOut: Float
+            var assistStick = 0f
+            var assistShaped = 0f
+            if (assistOn) {
+                // Assist: dead-zone, shape the stick, then let the controller add the telemetry-based part.
+                if (!assistWasOn) {
+                    assistWasOn = true
+                    stickShaper.reset(0f)
+                    assistController.reset(driftEngine.wheelValue) // ease from where the wheel was
+                    steerEstimator.reset()
+                }
+                assistStick = AssistOutput.applyDeadzone(rawSteerX, tuning.stickDeadzone)
+                assistShaped = stickShaper.process(assistStick, dtSec, tuning.assist.smoothness)
+                val t = telemetryReceiver?.latest
+                wheelForUi = assistController.tick(
+                    assistStick, assistShaped, stickShaper.flickThisTick,
+                    nowNs, dtSec, t, tuning.assist, tuning.maxLock
+                )
+                steerOut = AssistOutput.trim(wheelForUi, tuning)
+                if (t != null) steerEstimator.update(steerOut, t.steer, dtSec)
+                telemetryLogger?.log(
+                    nowNs / 1_000_000L, rawSteerX, assistShaped, wheelForUi,
+                    assistController.assistWeight, assistController.beta, assistController.betaDot, t
+                )
+            } else {
+                if (assistWasOn) {
+                    assistWasOn = false
+                    driftEngine.reset() // hold-wheel starts from centre again
+                }
+                driftEngine.tick(rawSteerX, dtSec, tuning)
+                if (tuning.clickEnabled && (driftEngine.crossedCenterThisTick || driftEngine.snapCompletedThisTick)) {
+                    clickAudio.play(tuning.clickVolume)
+                }
+                wheelForUi = driftEngine.wheelValue
+                steerOut = driftEngine.outputValue
             }
 
             // Passthrough all non-steering inputs unchanged; substitute only steering axis
@@ -85,7 +136,7 @@ class DriftInputLoop(
             mergedState.rt = physicalPad.rt
             when (tuning.steeringStick) {
                 SteeringStick.LEFT_X -> {
-                    mergedState.lx = driftEngine.outputValue
+                    mergedState.lx = steerOut
                     mergedState.ly = physicalPad.ly
                     mergedState.rx = physicalPad.rx
                     mergedState.ry = physicalPad.ry
@@ -93,22 +144,39 @@ class DriftInputLoop(
                 SteeringStick.RIGHT_X -> {
                     mergedState.lx = physicalPad.lx
                     mergedState.ly = physicalPad.ly
-                    mergedState.rx = driftEngine.outputValue
+                    mergedState.rx = steerOut
                     mergedState.ry = physicalPad.ry
                 }
             }
 
             // Update passive telemetry for UI
             telemetry.publish(
-                wheelValue = driftEngine.wheelValue,
-                outputValue = driftEngine.outputValue,
+                wheelValue = wheelForUi,
+                outputValue = steerOut,
                 rawStickX = rawSteerX,
-                state = driftEngine.state,
-                rateDegPerSec = driftEngine.rateDegPerSec,
-                decayCountdownProgress = driftEngine.decayCountdownProgress,
+                state = if (assistOn) DriftState.HOLD else driftEngine.state,
+                rateDegPerSec = if (assistOn) 0f else driftEngine.rateDegPerSec,
+                decayCountdownProgress = if (assistOn) 0f else driftEngine.decayCountdownProgress,
                 maxLock = tuning.maxLock,
                 controllerConnected = physicalPad.controllerConnected,
                 controllerName = physicalPad.controllerName
+            )
+
+            assistTelemetry.publish(
+                assistMode = assistOn,
+                rawStick = assistStick,
+                shaped = assistShaped,
+                wheelOut = wheelForUi,
+                xboxOut = steerOut,
+                weight = if (assistOn) assistController.assistWeight else 0f,
+                engagement = if (assistOn) assistController.engagement else 0f,
+                betaRad = assistController.beta,
+                betaDotRad = assistController.betaDot,
+                targetBetaRad = assistController.targetBeta,
+                fresh = assistOn && assistController.telemetryFresh,
+                latched = assistOn && assistController.latched,
+                packetDtSec = assistController.packetDtSec,
+                steerRatio = steerEstimator.ratio
             )
 
             val ch = inputChannelProvider()

@@ -3,6 +3,7 @@ package com.driftmode.settings
 import android.content.Context
 import android.content.SharedPreferences
 import android.view.KeyEvent
+import com.driftmode.assist.AssistTuning
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -48,7 +49,8 @@ data class DriftTuning(
     val clickVolume: Float = 0.65f,
     val borderGlowEnabled: Boolean = true,
     val outputScale: Float = 1.0f,            // Final output gain after curve (0.25..1.5), for games with hot/soft steering
-    val invertOutput: Boolean = false         // Flip steering output direction (display stays unchanged)
+    val invertOutput: Boolean = false,        // Flip steering output direction (display stays unchanged)
+    val assist: AssistTuning = AssistTuning() // Telemetry Drift Assist (Stage 2), saved per preset
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("maxRatePerSec", maxRatePerSec.toDouble())
@@ -70,6 +72,7 @@ data class DriftTuning(
         put("borderGlowEnabled", borderGlowEnabled)
         put("outputScale", outputScale.toDouble())
         put("invertOutput", invertOutput)
+        put("assist", assist.toJson())
     }
 
     companion object {
@@ -96,7 +99,8 @@ data class DriftTuning(
             clickVolume = obj.optDouble("clickVolume", 0.65).toFloat().coerceIn(0f, 1f),
             borderGlowEnabled = obj.optBoolean("borderGlowEnabled", true),
             outputScale = obj.optDouble("outputScale", 1.0).toFloat().coerceIn(0.25f, 1.5f),
-            invertOutput = obj.optBoolean("invertOutput", false)
+            invertOutput = obj.optBoolean("invertOutput", false),
+            assist = obj.optJSONObject("assist")?.let { AssistTuning.fromJson(it) } ?: AssistTuning()
         )
     }
 }

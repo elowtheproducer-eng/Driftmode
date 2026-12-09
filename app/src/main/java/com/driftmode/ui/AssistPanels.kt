@@ -1,0 +1,382 @@
+package com.driftmode.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.driftmode.assist.AssistMode
+import com.driftmode.assist.AssistStyle
+import com.driftmode.assist.AssistTelemetry
+import com.driftmode.assist.AssistTuning
+import com.driftmode.assist.TelemetryLogger
+import com.driftmode.telemetry.ForzaPacket
+import com.driftmode.telemetry.ReceiverState
+import com.driftmode.telemetry.TelemetryReceiver
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/** Everything the assist UI shows, copied once per frame so Compose can compare values. */
+internal data class AssistPanelState(
+    val live: Boolean = false,
+    val pps: Int = 0,
+    val receiverState: ReceiverState = ReceiverState.STOPPED,
+    val error: String = "",
+    val port: Int = 0,
+    val packetLength: Int = 0,
+    val rejected: Long = 0L,
+    val lastReject: String = "",
+    val raceOn: Int = 0,
+    val speed: Float = 0f,
+    val vx: Float = 0f,
+    val vz: Float = 0f,
+    val hasPacket: Boolean = false,
+    val speedOk: Boolean = true,
+    val gameSteer: Int = 0,
+    val assistMode: Boolean = false,
+    val weight: Float = 0f,
+    val engagement: Float = 0f,
+    val betaDeg: Float = 0f,
+    val betaDotDeg: Float = 0f,
+    val targetDeg: Float = 0f,
+    val fresh: Boolean = false,
+    val latched: Boolean = false,
+    val xboxOut: Float = 0f,
+    val steerRatio: Float = 0f,
+    val packetDtMs: Float = 0f,
+    val recording: Boolean = false,
+    val logPath: String = "",
+    val logDropped: Long = 0L,
+    val logError: String = ""
+)
+
+private fun round1(v: Float): Float = (v * 10f).roundToInt() / 10f
+private fun round2(v: Float): Float = (v * 100f).roundToInt() / 100f
+private const val RAD_TO_DEG = 57.29578f
+
+internal fun readAssistPanelState(
+    receiver: TelemetryReceiver,
+    assist: AssistTelemetry,
+    logger: TelemetryLogger,
+    nowNs: Long
+): AssistPanelState {
+    val t = receiver.latest
+    val a = assist.snapshot
+    val hasPacket = t.seq != 0L
+    return AssistPanelState(
+        live = receiver.isLive(nowNs),
+        pps = receiver.packetsPerSec,
+        receiverState = receiver.state,
+        error = receiver.errorMessage,
+        port = receiver.port,
+        packetLength = receiver.lastLength,
+        rejected = receiver.rejectedCount,
+        lastReject = receiver.lastRejectReason,
+        raceOn = t.raceOn,
+        speed = round2(t.speed),
+        vx = round2(t.vx),
+        vz = round2(t.vz),
+        hasPacket = hasPacket,
+        speedOk = !hasPacket || ForzaPacket.speedMatchesVelocity(t.speed, t.vx, t.vz),
+        gameSteer = t.steer,
+        assistMode = a.assistMode,
+        weight = round2(a.weight),
+        engagement = round2(a.engagement),
+        betaDeg = round1(a.betaRad * RAD_TO_DEG),
+        betaDotDeg = round1(a.betaDotRad * RAD_TO_DEG),
+        targetDeg = round1(a.targetBetaRad * RAD_TO_DEG),
+        fresh = a.fresh,
+        latched = a.latched,
+        xboxOut = round2(a.xboxOut),
+        steerRatio = round2(a.steerRatio),
+        packetDtMs = round1(a.packetDtSec * 1000f),
+        recording = logger.active,
+        logPath = logger.currentPath,
+        logDropped = logger.droppedRows,
+        logError = logger.lastError
+    )
+}
+
+private val PanelBg = Color(0xFF121720)
+private val PanelBorder = Color(0xFF232C3B)
+private val Muted = Color(0xFF9FB0C4)
+private val Good = Color(0xFF35D099)
+private val Bad = Color(0xFFFF4D4D)
+
+@Composable
+private fun Mono(text: String, color: Color = Color.White) {
+    Text(text, color = color, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+}
+
+/** "Drift Assist" block for the settings drawer. [onChange] works like the drawer's updateTuning. */
+@Composable
+internal fun AssistSettingsSection(
+    assist: AssistTuning,
+    enabled: Boolean,
+    panel: AssistPanelState,
+    wifiIp: String?,
+    onChange: ((AssistTuning) -> AssistTuning) -> Unit,
+    onRefreshIp: () -> Unit,
+    onRecordToggle: (Boolean) -> Unit
+) {
+    var showSetup by remember { mutableStateOf(false) }
+    var showDebug by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var portText by remember(assist.telemetryPort) { mutableStateOf(assist.telemetryPort.toString()) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(PanelBg)
+            .border(1.dp, PanelBorder, RoundedCornerShape(10.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text("Drift Assist", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+
+        Text("Mode", color = Muted, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (m in AssistMode.entries) {
+                FilterChip(
+                    selected = assist.mode == m,
+                    onClick = { if (enabled) onChange { it.copy(mode = m) } },
+                    label = { Text(m.label, fontSize = 11.sp) }
+                )
+            }
+        }
+
+        Text("Assist style", color = Muted, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (st in AssistStyle.entries) {
+                FilterChip(
+                    selected = assist.assistStyle == st,
+                    onClick = { if (enabled) onChange { it.copy(assistStyle = st) } },
+                    label = { Text(st.label, fontSize = 11.sp) }
+                )
+            }
+        }
+
+        SettingSlider("Assist Strength", "${(assist.assistStrength * 100).roundToInt()}%", assist.assistStrength, 0f..1f, enabled) { v ->
+            onChange { it.copy(assistStrength = v) }
+        }
+        SettingSlider("Max Drift Angle", "${assist.maxDriftAngleDeg.roundToInt()}°", assist.maxDriftAngleDeg, 15f..60f, enabled) { v ->
+            onChange { it.copy(maxDriftAngleDeg = v) }
+        }
+        SettingSlider("Stick Smoothness", "${(assist.smoothness * 100).roundToInt()}%", assist.smoothness, 0f..1f, enabled) { v ->
+            onChange { it.copy(smoothness = v) }
+        }
+        SettingSlider("Engage Angle", "${assist.engageAngleDeg.roundToInt()}°", assist.engageAngleDeg, 3f..12f, enabled) { v ->
+            onChange { it.copy(engageAngleDeg = v) }
+        }
+
+        // Telemetry port
+        val typedPort = portText.toIntOrNull()
+        val portProblem: String? = when {
+            typedPort == null -> "Enter a port number"
+            typedPort in AssistTuning.RESERVED_PORT_FIRST..AssistTuning.RESERVED_PORT_LAST ->
+                "Ports 5200 to 5300 are used by the game. Pick another."
+            !AssistTuning.isPortAllowed(typedPort) -> "Port must be 1024 to 65535"
+            else -> null
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Telemetry Port", color = Color.White, fontSize = 12.sp)
+            OutlinedTextField(
+                value = portText,
+                onValueChange = { raw ->
+                    val digits = raw.filter { c -> c.isDigit() }.take(5)
+                    portText = digits
+                    val p = digits.toIntOrNull()
+                    if (p != null && AssistTuning.isPortAllowed(p)) {
+                        onChange { it.copy(telemetryPort = p) }
+                    }
+                },
+                singleLine = true,
+                enabled = enabled,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.weight(1f)
+            )
+        }
+        if (portProblem != null) {
+            Text(portProblem, color = Bad, fontSize = 11.sp)
+        }
+
+        SettingToggle("Setup card (Xbox steps)", showSetup, true) { showSetup = it }
+        if (showSetup) {
+            SetupCard(wifiIp = wifiIp, port = assist.telemetryPort, onRefreshIp = onRefreshIp)
+        }
+
+        SettingToggle("Debug screen", showDebug, true) { showDebug = it }
+        if (showDebug) {
+            DebugPanel(panel)
+        }
+
+        SettingToggle("Advanced gains", showAdvanced, true) { showAdvanced = it }
+        if (showAdvanced) {
+            SettingSlider("Kff (per rad)", String.format("%.2f", assist.kff), assist.kff, 0f..3f, enabled) { v ->
+                onChange { it.copy(kff = v) }
+            }
+            SettingSlider("Kp (per rad)", String.format("%.2f", assist.kp), assist.kp, 0f..3f, enabled) { v ->
+                onChange { it.copy(kp = v) }
+            }
+            SettingSlider("Kd (seconds)", String.format("%.3f", assist.kd), assist.kd, 0f..0.5f, enabled) { v ->
+                onChange { it.copy(kd = v) }
+            }
+        }
+
+        SettingToggle("Record CSV log", panel.recording, true) { on -> onRecordToggle(on) }
+        if (panel.recording || panel.logPath.isNotEmpty()) {
+            Mono(panel.logPath.ifEmpty { "(starting)" }, Muted)
+            if (panel.recording) Mono("dropped rows: ${panel.logDropped}", Muted)
+        }
+        if (panel.logError.isNotEmpty()) {
+            Text("Log error: ${panel.logError}", color = Bad, fontSize = 11.sp)
+        }
+    }
+}
+
+@Composable
+private fun SetupCard(wifiIp: String?, port: Int, onRefreshIp: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF0E131B))
+            .border(1.dp, PanelBorder, RoundedCornerShape(8.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text("Forza Horizon 6 setup", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(modifier = Modifier.weight(1f)) {
+                Mono("Phone IP:  ${wifiIp ?: "not found (join Wi-Fi)"}", if (wifiIp != null) Good else Bad)
+                Mono("Port:      $port", Good)
+            }
+            OutlinedButton(
+                onClick = onRefreshIp,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) { Text("Refresh", fontSize = 11.sp) }
+        }
+        Text("1. On the Xbox open Settings > HUD and Gameplay.", color = Muted, fontSize = 11.sp)
+        Text("2. Data Out: On.", color = Muted, fontSize = 11.sp)
+        Text("3. Data Out IP Address: ${wifiIp ?: "the phone IP above"}.", color = Muted, fontSize = 11.sp)
+        Text("4. Data Out IP Port: $port.", color = Muted, fontSize = 11.sp)
+        Text("5. Drive. The chip at the top should say TELEMETRY LIVE.", color = Muted, fontSize = 11.sp)
+        Text(
+            "Phone and Xbox must be on the same network with no client/AP isolation (TP-Link EX511 " +
+                "extender: keep both on it). Give the phone a fixed IP with a DHCP reservation in the " +
+                "router, otherwise the Xbox setting breaks when the IP changes.",
+            color = Color(0xFFFFB020), fontSize = 11.sp
+        )
+    }
+}
+
+@Composable
+private fun DebugPanel(p: AssistPanelState) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(Color(0xFF0E131B))
+            .border(1.dp, PanelBorder, RoundedCornerShape(8.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text("Debug", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Mono("receiver: ${p.receiverState.name} port ${p.port}")
+        if (p.error.isNotEmpty()) Mono(p.error, Bad)
+        Mono("packet length: ${p.packetLength}   packets/s: ${p.pps}")
+        Mono("rejected: ${p.rejected}${if (p.lastReject.isNotEmpty()) " (${p.lastReject})" else ""}")
+        if (!p.hasPacket) {
+            Mono("no packet received yet", Muted)
+        } else {
+            val h = hypot(p.vx, p.vz)
+            Mono(
+                "Speed ${String.format("%.2f", p.speed)}  vs  hypot(vx,vz) ${String.format("%.2f", h)}  " +
+                    if (p.speedOk) "OK" else "MISMATCH: OFFSETS WRONG",
+                if (p.speedOk) Good else Bad
+            )
+            Mono("IsRaceOn: ${p.raceOn}   vx ${p.vx}  vz ${p.vz}")
+            Mono("game Steer: ${p.gameSteer}  (${String.format("%+.2f", p.gameSteer / 127f)})")
+        }
+        Mono("our output: ${String.format("%+.2f", p.xboxOut)}   Steer/out ratio: ${String.format("%.2f", p.steerRatio)}")
+        Mono("beta: ${p.betaDeg}°   betaDot: ${p.betaDotDeg}°/s   pkt dt: ${p.packetDtMs} ms")
+        Mono("a (engagement): ${String.format("%.2f", p.engagement)}   weight: ${String.format("%.2f", p.weight)}   latched: ${p.latched}")
+    }
+}
+
+/** Live readout on the HUD while Assist mode is on: beta, target vs actual, engagement bar. */
+@Composable
+internal fun AssistLiveReadout(p: AssistPanelState, modifier: Modifier = Modifier) {
+    val accent = if (!p.fresh) Color(0xFF7D8A9C) else if (p.latched) Color(0xFF35D099) else Color(0xFF2CC8E8)
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(PanelBg)
+            .border(1.dp, accent.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+            .padding(vertical = 8.dp, horizontal = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("ASSIST", color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+            Text(
+                if (!p.fresh) "no telemetry" else if (p.latched) "engaged" else "standby",
+                color = Muted, fontSize = 11.sp
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("β ${String.format("%+.1f", p.betaDeg)}°", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Text("target ${String.format("%+.1f", p.targetDeg)}°", color = Muted, fontSize = 13.sp, fontFamily = FontFamily.Monospace)
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(Color(0xFF1E2633))
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction = p.weight.coerceIn(0f, 1f))
+                    .fillMaxHeight()
+                    .background(accent)
+            )
+        }
+    }
+}

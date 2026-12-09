@@ -1,0 +1,240 @@
+package com.driftmode.telemetry
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** Builds synthetic little-endian Forza packets from the spec's offset table (hardcoded here on purpose). */
+object PacketBuilder {
+    fun build(length: Int = 324, fill: (ByteBuffer) -> Unit): ByteArray {
+        val bb = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN)
+        fill(bb)
+        return bb.array()
+    }
+
+    fun typical(length: Int = 324, vx: Float = 3f, vz: Float = 20f, speed: Float = 20.223f): ByteArray =
+        build(length) { b ->
+            b.putInt(0, 1)                // IsRaceOn
+            b.putInt(4, 123456)           // TimestampMS
+            b.putFloat(32, vx)
+            b.putFloat(36, 0.1f)
+            b.putFloat(40, vz)
+            b.putFloat(48, 0.75f)         // AngularVelocityY
+            b.putFloat(164, 0.11f)
+            b.putFloat(168, 0.22f)
+            b.putFloat(172, 1.33f)
+            b.putFloat(176, 1.44f)
+            b.putInt(212, 3456)           // CarOrdinal
+            b.putFloat(256, speed)
+            b.put(315, 200.toByte())      // Accel
+            b.put(316, 17.toByte())       // Brake
+            b.put(317, 5.toByte())        // Clutch
+            b.put(318, 255.toByte())      // HandBrake
+            b.put(319, 4)                 // Gear
+            b.put(320, (-100).toByte())   // Steer
+        }
+}
+
+class ForzaPacketTest {
+
+    @Test
+    fun offsets_matchTheSpecTable() {
+        assertEquals(324, ForzaOffsets.PACKET_LENGTH)
+        assertEquals(323, ForzaOffsets.PACKET_LENGTH_SHORT)
+        assertEquals(0, ForzaOffsets.IS_RACE_ON)
+        assertEquals(4, ForzaOffsets.TIMESTAMP_MS)
+        assertEquals(32, ForzaOffsets.VELOCITY_X)
+        assertEquals(36, ForzaOffsets.VELOCITY_Y)
+        assertEquals(40, ForzaOffsets.VELOCITY_Z)
+        assertEquals(48, ForzaOffsets.ANGULAR_VELOCITY_Y)
+        assertEquals(164, ForzaOffsets.TIRE_SLIP_ANGLE_FL)
+        assertEquals(168, ForzaOffsets.TIRE_SLIP_ANGLE_FR)
+        assertEquals(172, ForzaOffsets.TIRE_SLIP_ANGLE_RL)
+        assertEquals(176, ForzaOffsets.TIRE_SLIP_ANGLE_RR)
+        assertEquals(212, ForzaOffsets.CAR_ORDINAL)
+        assertEquals(256, ForzaOffsets.SPEED)
+        assertEquals(315, ForzaOffsets.ACCEL)
+        assertEquals(316, ForzaOffsets.BRAKE)
+        assertEquals(317, ForzaOffsets.CLUTCH)
+        assertEquals(318, ForzaOffsets.HANDBRAKE)
+        assertEquals(319, ForzaOffsets.GEAR)
+        assertEquals(320, ForzaOffsets.STEER)
+    }
+
+    @Test
+    fun parse_324ByteLittleEndianPacket_readsEveryConsumedField() {
+        val out = ForzaTelemetry()
+        val res = ForzaPacket.parse(PacketBuilder.typical(), 324, out)
+        assertEquals(ForzaPacket.OK, res)
+        assertEquals(324, out.packetLength)
+        assertEquals(1, out.raceOn)
+        assertEquals(123456, out.timestampMs)
+        assertEquals(3f, out.vx, 0f)
+        assertEquals(0.1f, out.vy, 0f)
+        assertEquals(20f, out.vz, 0f)
+        assertEquals(0.75f, out.angVelY, 0f)
+        assertEquals(0.11f, out.slipFL, 0f)
+        assertEquals(0.22f, out.slipFR, 0f)
+        assertEquals(1.33f, out.slipRL, 0f)
+        assertEquals(1.44f, out.slipRR, 0f)
+        assertEquals(3456, out.carOrdinal)
+        assertEquals(20.223f, out.speed, 0f)
+        assertEquals(200, out.accel)
+        assertEquals(17, out.brake)
+        assertEquals(5, out.clutch)
+        assertEquals(255, out.handBrake)
+        assertEquals(4, out.gear)
+        assertEquals(-100, out.steer)
+    }
+
+    @Test
+    fun parse_rightSteerIsPositive() {
+        val bytes = PacketBuilder.typical().also { it[320] = 127.toByte() }
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(bytes, 324, out))
+        assertEquals(127, out.steer)
+    }
+
+    @Test
+    fun parse_acceptsLength323() {
+        val out = ForzaTelemetry()
+        val res = ForzaPacket.parse(PacketBuilder.typical(323), 323, out)
+        assertEquals(ForzaPacket.OK, res)
+        assertEquals(323, out.packetLength)
+        assertEquals(-100, out.steer)
+    }
+
+    @Test
+    fun parse_rejectsWrongLengths() {
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(100), 100, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(500), 500, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 325, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 322, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 0, out))
+    }
+
+    @Test
+    fun parse_rejectsNaNAndInfinity() {
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(vx = Float.NaN), 324, out))
+        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(vz = Float.POSITIVE_INFINITY), 324, out))
+        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(speed = Float.NaN), 324, out))
+        val slipNaN = PacketBuilder.typical().also {
+            ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(172, Float.NaN)
+        }
+        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(slipNaN, 324, out))
+    }
+
+    @Test
+    fun parse_raceOffIsParsedAndReportedNotRejected() {
+        val bytes = PacketBuilder.typical().also {
+            ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putInt(0, 0)
+        }
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(bytes, 324, out))
+        assertEquals(0, out.raceOn)
+    }
+
+    @Test
+    fun speedCheck_matchesWithinAFewPercentAndFlagsWrongOffsets() {
+        assertTrue(ForzaPacket.speedMatchesVelocity(20.223f, 3f, 20f))   // hypot(3,20) = 20.22
+        assertTrue(ForzaPacket.speedMatchesVelocity(0f, 0f, 0f))
+        assertTrue(ForzaPacket.speedMatchesVelocity(30.5f, 0f, 30f))     // 1.7% off
+        assertFalse(ForzaPacket.speedMatchesVelocity(40f, 3f, 20f))      // 2x off: wrong offsets
+        assertFalse(ForzaPacket.speedMatchesVelocity(0f, 10f, 10f))
+    }
+
+    @Test
+    fun receiver_deliversPacketsOverLoopbackUdpAndCountsRejects() {
+        val rx = TelemetryReceiver()
+        val port = 20551
+        try {
+            rx.start(port)
+            waitFor { rx.state == ReceiverState.LISTENING || rx.state == ReceiverState.ERROR }
+            assertEquals(rx.errorMessage, ReceiverState.LISTENING, rx.state)
+
+            DatagramSocket().use { s ->
+                val addr = InetAddress.getByName("127.0.0.1")
+                val good = PacketBuilder.typical()
+                val bad = ByteArray(100)
+                s.send(DatagramPacket(bad, bad.size, addr, port))
+                for (i in 0 until 30) {
+                    s.send(DatagramPacket(good, good.size, addr, port))
+                    Thread.sleep(5)
+                }
+            }
+            waitFor { rx.acceptedCount >= 30 }
+            assertTrue("accepted=${rx.acceptedCount}", rx.acceptedCount >= 25)
+            assertEquals(1L, rx.rejectedCount)
+            assertEquals(20f, rx.latest.vz, 0f)
+            assertEquals(-100, rx.latest.steer)
+            assertTrue(rx.latest.seq >= 25L)
+            assertTrue(rx.latest.rxNs != 0L)
+            assertTrue(rx.isLive(System.nanoTime()))
+        } finally {
+            rx.stop()
+        }
+        assertEquals(ReceiverState.STOPPED, rx.state)
+    }
+
+    @Test
+    fun receiver_restartsOnPortChangeAndRefusesReservedPorts() {
+        val rx = TelemetryReceiver()
+        try {
+            rx.start(20552)
+            waitFor { rx.state == ReceiverState.LISTENING }
+            rx.start(20553)
+            waitFor { rx.state == ReceiverState.LISTENING && rx.port == 20553 }
+            assertEquals(20553, rx.port)
+            // same port again is a no-op, still listening
+            rx.start(20553)
+            assertEquals(ReceiverState.LISTENING, rx.state)
+
+            rx.start(5250)
+            assertEquals(ReceiverState.ERROR, rx.state)
+            assertTrue(rx.errorMessage.contains("5200"))
+            rx.start(80)
+            assertEquals(ReceiverState.ERROR, rx.state)
+        } finally {
+            rx.stop()
+        }
+    }
+
+    @Test
+    fun receiver_reportsBindFailureInsteadOfCrashing() {
+        val blocker = DatagramSocket(20554)
+        val rx = TelemetryReceiver()
+        try {
+            rx.start(20554)
+            waitFor { rx.state != ReceiverState.STARTING }
+            // SO_REUSEADDR on UDP may or may not allow sharing depending on the OS; either way no crash.
+            assertTrue(rx.state == ReceiverState.ERROR || rx.state == ReceiverState.LISTENING)
+        } finally {
+            rx.stop()
+            blocker.close()
+        }
+    }
+
+    @Test
+    fun netInfo_returnsNullOrAnIpv4Address() {
+        val ip = NetInfo.wifiIpv4()
+        if (ip != null) {
+            assertTrue(ip, Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(ip))
+        }
+    }
+
+    private fun waitFor(timeoutMs: Long = 3000, cond: () -> Boolean) {
+        val end = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < end) {
+            if (cond()) return
+            Thread.sleep(10)
+        }
+    }
+}

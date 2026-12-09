@@ -59,11 +59,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.driftmode.input.DriftEngine
 import com.driftmode.input.DriftState
+import com.driftmode.assist.AssistMode
+import com.driftmode.assist.AssistTelemetry
+import com.driftmode.assist.TelemetryLogger
 import com.driftmode.input.DriftTelemetry
 import com.driftmode.latency.NetTuner
 import com.driftmode.settings.DriftSettings
 import com.driftmode.settings.SnapButtonOption
 import com.driftmode.settings.SteeringStick
+import com.driftmode.telemetry.NetInfo
+import com.driftmode.telemetry.TelemetryReceiver
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.roundToInt
@@ -85,7 +90,12 @@ fun DriftOverlayScreen(
     rttMs: Float,
     practiceMode: Boolean,
     onSnapTouch: () -> Unit,
-    onLeave: () -> Unit
+    onLeave: () -> Unit,
+    telemetryReceiver: TelemetryReceiver,
+    assistTelemetry: AssistTelemetry,
+    telemetryLogger: TelemetryLogger,
+    onTelemetryPortChanged: (Int) -> Unit,
+    onRecordToggle: (Boolean) -> Unit
 ) {
     var wheelVal by remember { mutableFloatStateOf(0f) }
     var outVal by remember { mutableFloatStateOf(0f) }
@@ -102,6 +112,13 @@ fun DriftOverlayScreen(
     var tuning by remember { mutableStateOf(DriftSettings.tuning) }
     var activePresetId by remember { mutableStateOf(DriftSettings.activePresetId) }
     var customPresetName by remember { mutableStateOf("") }
+    var panel by remember { mutableStateOf(AssistPanelState()) }
+    var wifiIp by remember { mutableStateOf(NetInfo.wifiIpv4()) }
+
+    // Keep the Forza Data Out listener on the port of the active preset (idempotent for the same port)
+    LaunchedEffect(tuning.assist.telemetryPort) {
+        onTelemetryPortChanged(tuning.assist.telemetryPort)
+    }
 
     // Passive 60/120fps display readback off the input thread
     LaunchedEffect(telemetry) {
@@ -117,6 +134,7 @@ fun DriftOverlayScreen(
                 maxLock = snap.maxLock
                 padConnected = snap.controllerConnected
                 padName = snap.controllerName
+                panel = readAssistPanelState(telemetryReceiver, assistTelemetry, telemetryLogger, System.nanoTime())
             }
         }
     }
@@ -178,6 +196,10 @@ fun DriftOverlayScreen(
                         color = if (padConnected) Color(0xFF35D099) else Color(0xFFFF6B6B)
                     )
                     StatusPill(
+                        label = if (panel.live) "TELEMETRY LIVE (${panel.pps} Hz)" else "NO DATA",
+                        color = if (panel.live) Color(0xFF35D099) else Color(0xFF7D8A9C)
+                    )
+                    StatusPill(
                         label = if (practiceMode) "PRACTICE" else linkStatus,
                         color = if (practiceMode) Color(0xFF2CC8E8) else Color(0xFF35D099)
                     )
@@ -198,6 +220,19 @@ fun DriftOverlayScreen(
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Quick compare button: deliberately works even while settings are locked
+                    OutlinedButton(
+                        onClick = {
+                            val nextMode = if (tuning.assist.mode == AssistMode.ASSIST) AssistMode.HOLD_WHEEL else AssistMode.ASSIST
+                            val next = tuning.copy(assist = tuning.assist.copy(mode = nextMode))
+                            tuning = next
+                            DriftSettings.tuning = next
+                            DriftSettings.save()
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                    ) {
+                        Text(if (tuning.assist.mode == AssistMode.ASSIST) "Assist: ON" else "Assist: OFF")
+                    }
                     OutlinedButton(
                         onClick = { showSettings = !showSettings },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
@@ -322,6 +357,10 @@ fun DriftOverlayScreen(
                             accent = Color(0xFF9FB0C4),
                             modifier = Modifier.weight(1f)
                         )
+                    }
+
+                    if (tuning.assist.mode == AssistMode.ASSIST) {
+                        AssistLiveReadout(panel, Modifier.fillMaxWidth())
                     }
                 }
 
@@ -460,6 +499,16 @@ fun DriftOverlayScreen(
                             DriftSettings.save()
                         }
                     }
+
+                    AssistSettingsSection(
+                        assist = tuning.assist,
+                        enabled = enabled,
+                        panel = panel,
+                        wifiIp = wifiIp,
+                        onChange = { fn -> updateTuning { it.copy(assist = fn(it.assist)) } },
+                        onRefreshIp = { wifiIp = NetInfo.wifiIpv4() },
+                        onRecordToggle = onRecordToggle
+                    )
 
                     SettingSlider("Max Rate", "${String.format("%.1f", tuning.maxRatePerSec)} x/s", tuning.maxRatePerSec, 0.5f..5.0f, enabled) { v ->
                         updateTuning { it.copy(maxRatePerSec = v) }
@@ -753,7 +802,7 @@ private fun MetricBox(
 }
 
 @Composable
-private fun StatusPill(label: String, color: Color) {
+internal fun StatusPill(label: String, color: Color) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(12.dp))
@@ -774,7 +823,7 @@ private fun StatusPill(label: String, color: Color) {
 }
 
 @Composable
-private fun SettingSlider(
+internal fun SettingSlider(
     title: String,
     valueLabel: String,
     value: Float,
@@ -800,7 +849,7 @@ private fun SettingSlider(
 }
 
 @Composable
-private fun SettingToggle(
+internal fun SettingToggle(
     title: String,
     checked: Boolean,
     enabled: Boolean,

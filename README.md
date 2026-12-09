@@ -26,6 +26,14 @@ GitHub Actions workflow (`.github/workflows/build.yml`) runs:
 - **Video:** the phone does not display the game. WebRTC still decodes the incoming video into a no-op sink to keep the Xbox session healthy.
 - **Snap button:** the chosen snap button is consumed by the app and is never sent to the Xbox while Drift Mode is on.
 
+## Stage 2: Telemetry Drift Assist (Forza Horizon 6)
+A second steering mode next to the hold-wheel (selectable per preset, quick **Assist: ON/OFF** button on the overlay). It reads the game's "Data Out" UDP telemetry and shapes the steering the game receives: tap-tap corrections become smooth glides and the car holds a wider, steadier angle.
+
+- **Game setup:** Settings > HUD and Gameplay > Data Out **On**, Data Out IP Address = the phone's Wi-Fi IP (shown in the Setup card; give the phone a DHCP reservation), Data Out IP Port = the app's port (default **20440**, never 5200 to 5300).
+- **Check it first:** the top chip shows `TELEMETRY LIVE (xx Hz)`; the Debug screen shows `Speed` next to `hypot(vx, vz)` (red if the packet offsets are wrong), packet length and packets/s.
+- **Files:** `telemetry/` (packet parser, UDP receiver), `assist/` (`StickShaper`, `AssistController`, `AssistTuning`, CSV `TelemetryLogger`), `ui/AssistPanels.kt`.
+- **Tuning:** turn on *Record CSV log*; files land in the app's external files dir (`Android/data/com.driftmode/files`). The default gains are starting values to be fitted from those logs.
+
 ## Changelog (merged build)
 - Input loop uses absolute-deadline scheduling, so it holds 125/250 Hz instead of sagging to work time plus sleep.
 - UI telemetry is published as one coherent per-tick snapshot instead of nine separately read fields.

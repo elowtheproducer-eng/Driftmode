@@ -16,6 +16,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import com.driftmode.assist.AssistTelemetry
+import com.driftmode.assist.TelemetryLogger
 import com.driftmode.audio.CenterClickAudio
 import com.driftmode.auth.XboxAuth
 import com.driftmode.input.DriftEngine
@@ -30,7 +32,11 @@ import com.driftmode.settings.ResolutionTier
 import com.driftmode.stream.HomeConsoleSource
 import com.driftmode.stream.PeerManager
 import com.driftmode.stream.StreamSession
+import com.driftmode.telemetry.TelemetryReceiver
 import com.driftmode.util.Diag
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class DriftActivity : ComponentActivity() {
     companion object {
@@ -48,6 +54,9 @@ class DriftActivity : ComponentActivity() {
     private lateinit var telemetry: DriftTelemetry
     private lateinit var physicalPad: PhysicalPad
     private lateinit var inputLoop: DriftInputLoop
+    private val telemetryReceiver = TelemetryReceiver()
+    private val assistTelemetry = AssistTelemetry()
+    private val telemetryLogger = TelemetryLogger()
 
     @Volatile private var inputChannel: InputChannel? = null
     private var peerManager: PeerManager? = null
@@ -79,8 +88,14 @@ class DriftActivity : ComponentActivity() {
             driftEngine = driftEngine,
             telemetry = telemetry,
             clickAudio = clickAudio,
-            inputChannelProvider = { inputChannel }
+            inputChannelProvider = { inputChannel },
+            telemetryReceiver = telemetryReceiver,
+            assistTelemetry = assistTelemetry,
+            telemetryLogger = telemetryLogger
         )
+        // Forza "Data Out" listener: runs from the start so the chip / debug screen can be checked
+        // before any steering is changed. The overlay restarts it when the port setting changes.
+        telemetryReceiver.start(DriftSettings.tuning.assist.telemetryPort)
 
         val practiceMode = intent.getBooleanExtra(EXTRA_PRACTICE_MODE, false)
         if (practiceMode) {
@@ -109,7 +124,12 @@ class DriftActivity : ComponentActivity() {
                     rttMs = rttMs,
                     practiceMode = practiceMode,
                     onSnapTouch = { driftEngine.requestSnap() },
-                    onLeave = { leaveDriftMode() }
+                    onLeave = { leaveDriftMode() },
+                    telemetryReceiver = telemetryReceiver,
+                    assistTelemetry = assistTelemetry,
+                    telemetryLogger = telemetryLogger,
+                    onTelemetryPortChanged = { port -> telemetryReceiver.start(port) },
+                    onRecordToggle = { on -> setRecording(on) }
                 )
             }
         }
@@ -163,6 +183,16 @@ class DriftActivity : ComponentActivity() {
         }.start()
     }
 
+    private fun setRecording(on: Boolean) {
+        if (on) {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            Thread { telemetryLogger.start(dir, stamp) }.start()
+        } else {
+            Thread { telemetryLogger.stop() }.start()
+        }
+    }
+
     private fun hideSystemBars() {
         window.insetsController?.let { ctrl ->
             ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
@@ -186,6 +216,8 @@ class DriftActivity : ComponentActivity() {
 
     private fun leaveDriftMode() {
         inputLoop.stop()
+        telemetryLogger.stop()
+        telemetryReceiver.stop()
         peerManager?.releaseFactory()
         peerManager = null
         osHints.release()
@@ -196,6 +228,8 @@ class DriftActivity : ComponentActivity() {
     override fun onDestroy() {
         super.onDestroy()
         inputLoop.stop()
+        telemetryLogger.stop()
+        telemetryReceiver.stop()
         peerManager?.releaseFactory()
         peerManager = null
         osHints.release()

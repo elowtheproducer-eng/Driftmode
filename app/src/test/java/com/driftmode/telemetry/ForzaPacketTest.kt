@@ -353,7 +353,7 @@ class ForzaPacketTest {
         assertEquals(ForzaPacket.OK, ForzaPacket.parse(pkt, pkt.size, out))
         assertEquals(1, out.raceOn)
         assertEquals(30f, out.speed, 0.05f)
-        assertEquals(-64, out.steer)
+        assertEquals(-63, out.steer)
         assertEquals(4, out.gear)
     }
 

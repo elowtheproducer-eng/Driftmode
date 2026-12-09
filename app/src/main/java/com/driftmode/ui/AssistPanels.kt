@@ -37,6 +37,7 @@ import com.driftmode.assist.AssistTelemetry
 import com.driftmode.assist.AssistTuning
 import com.driftmode.assist.TelemetryLogger
 import com.driftmode.telemetry.ForzaPacket
+import com.driftmode.telemetry.NetInfo
 import com.driftmode.telemetry.ReceiverState
 import com.driftmode.telemetry.TelemetryReceiver
 import kotlin.math.hypot
@@ -140,7 +141,7 @@ internal fun AssistSettingsSection(
     assist: AssistTuning,
     enabled: Boolean,
     panel: AssistPanelState,
-    wifiIp: String?,
+    nets: List<NetInfo.Candidate>,
     onChange: ((AssistTuning) -> AssistTuning) -> Unit,
     onRefreshIp: () -> Unit,
     onRecordToggle: (Boolean) -> Unit
@@ -233,7 +234,7 @@ internal fun AssistSettingsSection(
 
         SettingToggle("Setup card (Xbox steps)", showSetup, true) { showSetup = it }
         if (showSetup) {
-            SetupCard(wifiIp = wifiIp, port = assist.telemetryPort, onRefreshIp = onRefreshIp)
+            SetupCard(nets = nets, port = assist.telemetryPort, onRefreshIp = onRefreshIp)
         }
 
         SettingToggle("Debug screen", showDebug, true) { showDebug = it }
@@ -266,7 +267,9 @@ internal fun AssistSettingsSection(
 }
 
 @Composable
-private fun SetupCard(wifiIp: String?, port: Int, onRefreshIp: () -> Unit) {
+private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () -> Unit) {
+    val best = nets.firstOrNull()
+    val ip = best?.ip
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -279,7 +282,10 @@ private fun SetupCard(wifiIp: String?, port: Int, onRefreshIp: () -> Unit) {
         Text("Forza Horizon 6 setup", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Column(modifier = Modifier.weight(1f)) {
-                Mono("Phone IP:  ${wifiIp ?: "not found (join Wi-Fi)"}", if (wifiIp != null) Good else Bad)
+                Mono(
+                    "Phone IP:  ${ip ?: "not found"}${if (best != null) "  (${best.kind.label}, ${best.iface})" else ""}",
+                    if (ip != null) Good else Bad
+                )
                 Mono("Port:      $port", Good)
             }
             OutlinedButton(
@@ -287,17 +293,36 @@ private fun SetupCard(wifiIp: String?, port: Int, onRefreshIp: () -> Unit) {
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
             ) { Text("Refresh", fontSize = 11.sp) }
         }
+        if (nets.size > 1) {
+            Text("Other addresses on this phone:", color = Muted, fontSize = 11.sp)
+            for (n in nets.drop(1)) Mono("${n.iface}  ${n.ip}  (${n.kind.label})", Muted)
+        }
+        if (ip == null) {
+            Text(
+                "No usable address. Turn the phone hotspot on (or join Wi-Fi), then tap Refresh.",
+                color = Bad, fontSize = 11.sp
+            )
+        }
         Text("1. On the Xbox open Settings > HUD and Gameplay.", color = Muted, fontSize = 11.sp)
         Text("2. Data Out: On.", color = Muted, fontSize = 11.sp)
-        Text("3. Data Out IP Address: ${wifiIp ?: "the phone IP above"}.", color = Muted, fontSize = 11.sp)
+        Text("3. Data Out IP Address: ${ip ?: "the phone IP above"}.", color = Muted, fontSize = 11.sp)
         Text("4. Data Out IP Port: $port.", color = Muted, fontSize = 11.sp)
-        Text("5. Drive. The chip at the top should say TELEMETRY LIVE.", color = Muted, fontSize = 11.sp)
-        Text(
-            "Phone and Xbox must be on the same network with no client/AP isolation (TP-Link EX511 " +
-                "extender: keep both on it). Give the phone a fixed IP with a DHCP reservation in the " +
-                "router, otherwise the Xbox setting breaks when the IP changes.",
-            color = Color(0xFFFFB020), fontSize = 11.sp
-        )
+        Text("5. Drive. The chip at the top should say LIVE.", color = Muted, fontSize = 11.sp)
+        if (best?.kind == NetInfo.Kind.HOTSPOT) {
+            Text(
+                "Hotspot setup: the Xbox is connected to this phone's hotspot, so the phone's hotspot " +
+                    "address above is the right one. It stays the same every time, no router settings needed. " +
+                    "Keep the hotspot on while you play.",
+                color = Color(0xFF2CC8E8), fontSize = 11.sp
+            )
+        } else if (best != null) {
+            Text(
+                "Phone and Xbox must be on the same network with no client isolation. Give the phone a " +
+                    "fixed IP (DHCP reservation in the router), otherwise the Xbox setting breaks when it changes. " +
+                    "If the Xbox is on this phone's hotspot instead, turn the hotspot on and tap Refresh.",
+                color = Color(0xFFFFB020), fontSize = 11.sp
+            )
+        }
     }
 }
 

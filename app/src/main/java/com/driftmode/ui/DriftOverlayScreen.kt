@@ -1,5 +1,6 @@
 package com.driftmode.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -9,6 +10,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -113,7 +117,10 @@ fun DriftOverlayScreen(
     var activePresetId by remember { mutableStateOf(DriftSettings.activePresetId) }
     var customPresetName by remember { mutableStateOf("") }
     var panel by remember { mutableStateOf(AssistPanelState()) }
-    var wifiIp by remember { mutableStateOf(NetInfo.wifiIpv4()) }
+    var nets by remember { mutableStateOf(NetInfo.candidates()) }
+
+    // System back / back gesture closes the settings drawer first (takes priority over the activity's exit handler)
+    BackHandler(enabled = showSettings) { showSettings = false }
 
     // Keep the Forza Data Out listener on the port of the active preset (idempotent for the same port)
     LaunchedEffect(tuning.assist.telemetryPort) {
@@ -175,6 +182,7 @@ fun DriftOverlayScreen(
                     )
                 } else Modifier
             )
+            .safeDrawingPadding() // stay clear of the camera cutout / system gesture bars
             .padding(12.dp)
     ) {
         Column(
@@ -187,16 +195,20 @@ fun DriftOverlayScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Pills scroll sideways instead of pushing the buttons off screen (long status text, RTT, NetTuner)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatusPill(
-                        label = if (padConnected) padName.take(22) else "No Controller",
+                        label = if (padConnected) padName.take(16) else "No Controller",
                         color = if (padConnected) Color(0xFF35D099) else Color(0xFFFF6B6B)
                     )
                     StatusPill(
-                        label = if (panel.live) "TELEMETRY LIVE (${panel.pps} Hz)" else "NO DATA",
+                        label = if (panel.live) "LIVE ${panel.pps} Hz" else "NO DATA",
                         color = if (panel.live) Color(0xFF35D099) else Color(0xFF7D8A9C)
                     )
                     StatusPill(
@@ -219,7 +231,11 @@ fun DriftOverlayScreen(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                // Buttons never shrink or scroll: Settings / Exit are always reachable
+                Row(
+                    modifier = Modifier.padding(start = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     // Quick compare button: deliberately works even while settings are locked
                     OutlinedButton(
                         onClick = {
@@ -231,19 +247,19 @@ fun DriftOverlayScreen(
                         },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        Text(if (tuning.assist.mode == AssistMode.ASSIST) "Assist: ON" else "Assist: OFF")
+                        Text(if (tuning.assist.mode == AssistMode.ASSIST) "Assist: ON" else "Assist: OFF", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = { showSettings = !showSettings },
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        Text(if (showSettings) "Hide Settings" else if (settingsLocked) "Settings (Locked)" else "Settings")
+                        Text(if (showSettings) "Close" else "Settings", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = onLeave,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
                     ) {
-                        Text("Exit")
+                        Text("Exit", maxLines = 1)
                     }
                 }
             }
@@ -403,6 +419,15 @@ fun DriftOverlayScreen(
 
         // Slide-over Settings & Presets Drawer (hidden while driving)
         if (showSettings) {
+            // Tap anywhere outside the drawer to close it
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { showSettings = false }
+            )
             Surface(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
@@ -420,6 +445,15 @@ fun DriftOverlayScreen(
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        OutlinedButton(
+                            onClick = { showSettings = false },
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp)
+                        ) { Text("Close  ✕", color = Color.White) }
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -504,9 +538,9 @@ fun DriftOverlayScreen(
                         assist = tuning.assist,
                         enabled = enabled,
                         panel = panel,
-                        wifiIp = wifiIp,
+                        nets = nets,
                         onChange = { fn -> updateTuning { it.copy(assist = fn(it.assist)) } },
-                        onRefreshIp = { wifiIp = NetInfo.wifiIpv4() },
+                        onRefreshIp = { nets = NetInfo.candidates() },
                         onRecordToggle = onRecordToggle
                     )
 

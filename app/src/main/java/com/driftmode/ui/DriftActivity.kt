@@ -1,6 +1,8 @@
 package com.driftmode.ui
 
 import android.os.Bundle
+import android.os.SystemClock
+import android.widget.Toast
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowInsets
@@ -16,6 +18,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
+import androidx.core.view.WindowCompat
 import com.driftmode.assist.AssistTelemetry
 import com.driftmode.assist.TelemetryLogger
 import com.driftmode.audio.CenterClickAudio
@@ -61,6 +64,7 @@ class DriftActivity : ComponentActivity() {
     @Volatile private var inputChannel: InputChannel? = null
     private var peerManager: PeerManager? = null
 
+    private var lastBackMs = 0L
     private var linkStatus by mutableStateOf("Connecting...")
     private var rttMs by mutableFloatStateOf(0f)
 
@@ -68,6 +72,8 @@ class DriftActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         DriftSettings.init(this)
 
+        // Let Compose see the cutout / gesture insets so the HUD is laid out inside the safe area
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val lp = window.attributes
         lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -106,7 +112,15 @@ class DriftActivity : ComponentActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                leaveDriftMode()
+                // Back gesture / button: a second press within 2 s exits, so a stray edge swipe
+                // mid-drive does not drop the stream. (An open settings drawer closes first, in Compose.)
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastBackMs < 2000L) {
+                    leaveDriftMode()
+                } else {
+                    lastBackMs = now
+                    Toast.makeText(this@DriftActivity, "Swipe back again to exit", Toast.LENGTH_SHORT).show()
+                }
             }
         })
 
@@ -181,6 +195,17 @@ class DriftActivity : ComponentActivity() {
                     runOnUiThread { linkStatus = "Start failed: ${it.message}" }
                 }
         }.start()
+    }
+
+    // The stream start, system dialogs and gesture swipes can bring the bars back: hide them again.
+    override fun onResume() {
+        super.onResume()
+        hideSystemBars()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
     }
 
     private fun setRecording(on: Boolean) {

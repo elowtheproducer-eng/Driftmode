@@ -377,13 +377,32 @@ class TelemetryReceiver {
                 // Real AF_INET socket. Plain DatagramSocket(null) is a dual-stack AF_INET6 socket on Android;
                 // IPv4 datagrams (the Xbox sends IPv4) then arrive as v4-mapped addresses, which is one more
                 // thing that can differ per vendor. An IPv4 channel removes that variable.
-                val ch = DatagramChannel.open(StandardProtocolFamily.INET)
-                channel = ch
-                val s = ch.socket()
-                socket = s
-                s.reuseAddress = true
-                runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                s.bind(InetSocketAddress(workerPort)) // IPv4 wildcard: every interface incl. the hotspot
+                // On Android, InetSocketAddress(port) is the IPv6 wildcard "::", which an IPv4 channel refuses
+                // ("Unsupported address type"). So bind explicitly to the IPv4 wildcard 0.0.0.0. If that still
+                // fails on some phone, fall back to a normal dual-stack socket (it receives IPv4 too).
+                val any4 = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
+                var made: DatagramSocket? = null
+                try {
+                    val ch = DatagramChannel.open(StandardProtocolFamily.INET)
+                    channel = ch
+                    val s = ch.socket()
+                    socket = s
+                    s.reuseAddress = true
+                    runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
+                    s.bind(InetSocketAddress(any4, workerPort))
+                    made = s
+                } catch (e4: Exception) {
+                    runCatching { socket?.close() }
+                    runCatching { channel?.close() }
+                    channel = null
+                    val s = DatagramSocket(null)
+                    socket = s
+                    s.reuseAddress = true
+                    runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
+                    s.bind(InetSocketAddress(workerPort))
+                    made = s
+                }
+                val s = made!!
                 s.soTimeout = if (primary) SOCKET_TIMEOUT_MS else PROBE_TIMEOUT_MS
                 s
             } catch (e: Exception) {

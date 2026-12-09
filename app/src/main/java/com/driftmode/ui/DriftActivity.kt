@@ -148,7 +148,11 @@ class DriftActivity : ComponentActivity() {
                     assistTelemetry = assistTelemetry,
                     telemetryLogger = telemetryLogger,
                     onTelemetryPortChanged = { port -> telemetryReceiver.start(port) },
-                    onRecordToggle = { on -> setRecording(on) }
+                    onRecordToggle = { on -> setRecording(on) },
+                    onSelfTest = {
+                        val ips = com.driftmode.telemetry.NetInfo.candidates().map { it.ip }
+                        Thread { telemetryReceiver.selfTest(ips) }.start()
+                    }
                 )
             }
         }

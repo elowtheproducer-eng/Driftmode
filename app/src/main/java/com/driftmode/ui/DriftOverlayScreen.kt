@@ -100,7 +100,8 @@ fun DriftOverlayScreen(
     assistTelemetry: AssistTelemetry,
     telemetryLogger: TelemetryLogger,
     onTelemetryPortChanged: (Int) -> Unit,
-    onRecordToggle: (Boolean) -> Unit
+    onRecordToggle: (Boolean) -> Unit,
+    onSelfTest: () -> Unit
 ) {
     var wheelVal by remember { mutableFloatStateOf(0f) }
     var outVal by remember { mutableFloatStateOf(0f) }
@@ -212,12 +213,12 @@ fun DriftOverlayScreen(
                         label = when {
                             panel.live -> "LIVE ${panel.pps} Hz"
                             panel.receiverState == ReceiverState.ERROR -> "UDP ERROR"
-                            panel.rejected > 0L && panel.pps == 0 -> "BAD PACKET ${panel.packetLength}B"
+                            panel.received > 0L && panel.pps == 0 -> "BAD PACKET ${panel.packetLength}B"
                             else -> "NO DATA"
                         },
                         color = when {
                             panel.live -> Color(0xFF35D099)
-                            panel.receiverState == ReceiverState.ERROR || panel.rejected > 0L -> Color(0xFFFF6B6B)
+                            panel.receiverState == ReceiverState.ERROR || (panel.received > 0L && panel.pps == 0) -> Color(0xFFFF6B6B)
                             else -> Color(0xFF7D8A9C)
                         }
                     )
@@ -557,7 +558,8 @@ fun DriftOverlayScreen(
                         nets = nets,
                         onChange = { fn -> updateTuning { it.copy(assist = fn(it.assist)) } },
                         onRefreshIp = { nets = NetInfo.candidates() },
-                        onRecordToggle = onRecordToggle
+                        onRecordToggle = onRecordToggle,
+                        onSelfTest = onSelfTest
                     )
 
                     SettingSlider("Max Rate", "${String.format("%.1f", tuning.maxRatePerSec)} x/s", tuning.maxRatePerSec, 0.5f..5.0f, enabled) { v ->

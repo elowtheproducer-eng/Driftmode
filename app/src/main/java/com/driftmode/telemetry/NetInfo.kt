@@ -62,6 +62,21 @@ object NetInfo {
 
     fun best(): Candidate? = candidates().firstOrNull()
 
+    /** One line per network interface (name, up/down, every address) for the debug screen. */
+    fun describeAll(): List<String> {
+        return try {
+            val out = ArrayList<String>()
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return listOf("no interfaces")
+            for (ni in ifaces) {
+                val addrs = ni.inetAddresses.toList().joinToString(" ") { (it.hostAddress ?: "?").substringBefore('%') }
+                out.add("${ni.name} ${if (ni.isUp) "UP" else "down"}${if (ni.isLoopback) " lo" else ""}  $addrs")
+            }
+            out.sorted()
+        } catch (e: Exception) {
+            listOf("error: ${e.message}")
+        }
+    }
+
     /** The address to type into the Xbox, or null when none was found. */
     fun wifiIpv4(): String? = best()?.ip
 }

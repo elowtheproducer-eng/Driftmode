@@ -4,6 +4,7 @@ import com.driftmode.assist.AssistTuning
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
 
@@ -48,6 +49,15 @@ class TelemetryReceiver {
         private set
     @Volatile var lastRejectReason: String = ""
         private set
+    /** Every datagram that reached the socket, valid or not. 0 here means nothing arrives at all. */
+    @Volatile var receivedCount: Long = 0L
+        private set
+    @Volatile var lastSender: String = ""
+        private set
+    @Volatile var boundTo: String = ""
+        private set
+    @Volatile var selfTestResult: String = ""
+        private set
 
     private var worker: Worker? = null
 
@@ -90,6 +100,41 @@ class TelemetryReceiver {
         t.start()
     }
 
+    /**
+     * Sends a synthetic packet to this app's own port (127.0.0.1 and each address in [localIps]) and
+     * reports which ones arrive. Proves socket, bind and parser independently of the Xbox. Blocking
+     * (about 0.4 s per target): call from a background thread. Test packets are counted as received.
+     */
+    fun selfTest(localIps: List<String>) {
+        val p = port
+        if (state != ReceiverState.LISTENING) {
+            selfTestResult = "Receiver is $state, nothing to test"
+            return
+        }
+        selfTestResult = "testing..."
+        val payload = ByteArray(ForzaOffsets.PACKET_LENGTH)
+        val sb = StringBuilder()
+        try {
+            DatagramSocket().use { s ->
+                for (target in listOf("127.0.0.1") + localIps) {
+                    val before = receivedCount
+                    val ok = try {
+                        s.send(java.net.DatagramPacket(payload, payload.size, InetAddress.getByName(target), p))
+                        val end = System.nanoTime() + 400_000_000L
+                        while (receivedCount == before && System.nanoTime() < end) Thread.sleep(10)
+                        receivedCount > before
+                    } catch (e: Exception) {
+                        false
+                    }
+                    sb.append(target).append(if (ok) ": OK  " else ": NO  ")
+                }
+            }
+        } catch (e: Exception) {
+            sb.append("error: ").append(e.message)
+        }
+        selfTestResult = sb.toString().trim()
+    }
+
     @Synchronized
     fun stop() {
         stopInternal()
@@ -114,6 +159,9 @@ class TelemetryReceiver {
         acceptedCount = 0L
         rejectedCount = 0L
         lastRejectReason = ""
+        receivedCount = 0L
+        lastSender = ""
+        boundTo = ""
     }
 
     private inner class Worker(private val workerPort: Int) : Runnable {
@@ -127,7 +175,9 @@ class TelemetryReceiver {
                 socket = s
                 s.reuseAddress = true
                 runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                s.bind(InetSocketAddress(workerPort))
+                // explicit IPv4 wildcard: reachable on every interface incl. the hotspot (ap0 / swlan0)
+                s.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), workerPort))
+                boundTo = "0.0.0.0:$workerPort"
                 s.soTimeout = SOCKET_TIMEOUT_MS
                 s
             } catch (e: Exception) {
@@ -150,6 +200,7 @@ class TelemetryReceiver {
             var seq = 0L
             var windowStartNs = System.nanoTime()
             var windowCount = 0
+            var lastSenderNs = 0L
 
             while (alive) {
                 try {
@@ -158,6 +209,11 @@ class TelemetryReceiver {
                     val now = System.nanoTime()
                     val len = pkt.length
                     lastLength = len
+                    receivedCount++
+                    if (now - lastSenderNs > 500_000_000L) {
+                        lastSenderNs = now
+                        lastSender = "${pkt.address?.hostAddress}:${pkt.port}"
+                    }
                     val out = buffers[nextIdx]
                     val result = ForzaPacket.parse(buf, len, out)
                     if (result == ForzaPacket.OK) {

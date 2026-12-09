@@ -246,3 +246,30 @@ class ForzaPacketTest {
         }
     }
 }
+
+class ReceiverSelfTestTest {
+    @Test
+    fun selfTest_reportsLoopbackAndCountsDatagrams() {
+        val rx = TelemetryReceiver()
+        try {
+            rx.start(20561)
+            val end = System.currentTimeMillis() + 3000
+            while (rx.state != ReceiverState.LISTENING && System.currentTimeMillis() < end) Thread.sleep(10)
+            assertEquals("0.0.0.0:20561", rx.boundTo)
+            assertEquals(0L, rx.receivedCount)
+            rx.selfTest(emptyList())
+            assertTrue(rx.selfTestResult, rx.selfTestResult.contains("127.0.0.1: OK"))
+            assertTrue(rx.receivedCount >= 1L)
+            assertTrue(rx.lastSender.startsWith("127.0.0.1:"))
+        } finally {
+            rx.stop()
+        }
+    }
+
+    @Test
+    fun selfTest_whenNotListening_saysSo() {
+        val rx = TelemetryReceiver()
+        rx.selfTest(emptyList())
+        assertTrue(rx.selfTestResult.contains("STOPPED"))
+    }
+}

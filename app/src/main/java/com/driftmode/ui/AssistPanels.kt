@@ -52,6 +52,10 @@ internal data class AssistPanelState(
     val port: Int = 0,
     val packetLength: Int = 0,
     val rejected: Long = 0L,
+    val received: Long = 0L,
+    val lastSender: String = "",
+    val boundTo: String = "",
+    val selfTest: String = "",
     val lastReject: String = "",
     val raceOn: Int = 0,
     val speed: Float = 0f,
@@ -98,6 +102,10 @@ internal fun readAssistPanelState(
         port = receiver.port,
         packetLength = receiver.lastLength,
         rejected = receiver.rejectedCount,
+        received = receiver.receivedCount,
+        lastSender = receiver.lastSender,
+        boundTo = receiver.boundTo,
+        selfTest = receiver.selfTestResult,
         lastReject = receiver.lastRejectReason,
         raceOn = t.raceOn,
         speed = round2(t.speed),
@@ -144,7 +152,8 @@ internal fun AssistSettingsSection(
     nets: List<NetInfo.Candidate>,
     onChange: ((AssistTuning) -> AssistTuning) -> Unit,
     onRefreshIp: () -> Unit,
-    onRecordToggle: (Boolean) -> Unit
+    onRecordToggle: (Boolean) -> Unit,
+    onSelfTest: () -> Unit
 ) {
     var showSetup by remember { mutableStateOf(false) }
     var showDebug by remember { mutableStateOf(false) }
@@ -239,7 +248,7 @@ internal fun AssistSettingsSection(
 
         SettingToggle("Debug screen", showDebug, true) { showDebug = it }
         if (showDebug) {
-            DebugPanel(panel)
+            DebugPanel(panel, onSelfTest)
         }
 
         SettingToggle("Advanced gains", showAdvanced, true) { showAdvanced = it }
@@ -327,7 +336,8 @@ private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () 
 }
 
 @Composable
-private fun DebugPanel(p: AssistPanelState) {
+private fun DebugPanel(p: AssistPanelState, onSelfTest: () -> Unit) {
+    var ifaces by remember { mutableStateOf(NetInfo.describeAll()) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -338,9 +348,27 @@ private fun DebugPanel(p: AssistPanelState) {
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Text("Debug", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        Mono("receiver: ${p.receiverState.name} port ${p.port}")
+        Mono("receiver: ${p.receiverState.name}  bound ${p.boundTo.ifEmpty { "-" }}")
         if (p.error.isNotEmpty()) Mono(p.error, Bad)
-        Mono("packet length: ${p.packetLength}   packets/s: ${p.pps}")
+        Mono(
+            "datagrams reaching the socket: ${p.received}" +
+                if (p.received == 0L) "  <- nothing arrives" else "",
+            if (p.received == 0L) Bad else Good
+        )
+        if (p.lastSender.isNotEmpty()) Mono("last sender: ${p.lastSender}")
+        Mono("packet length: ${p.packetLength}   valid packets/s: ${p.pps}")
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = onSelfTest,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) { Text("Self-test", fontSize = 11.sp) }
+            OutlinedButton(
+                onClick = { ifaces = NetInfo.describeAll() },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) { Text("Refresh interfaces", fontSize = 11.sp) }
+        }
+        if (p.selfTest.isNotEmpty()) Mono("self-test: ${p.selfTest}", if (p.selfTest.contains("NO")) Bad else Good)
+        for (line in ifaces) Mono(line, Muted)
         Mono("rejected: ${p.rejected}${if (p.lastReject.isNotEmpty()) " (${p.lastReject})" else ""}")
         if (!p.hasPacket) {
             Mono("no packet received yet", Muted)

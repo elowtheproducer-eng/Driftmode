@@ -84,6 +84,16 @@ class AssistTuningTest {
     }
 
     @Test
+    fun driftTuning_rumbleSettingsRoundTripAndDefault() {
+        assertEquals(true, DriftTuning().rumbleEnabled)
+        assertEquals(1f, DriftTuning().rumbleStrength, 0f)
+        val t = DriftTuning(rumbleEnabled = false, rumbleStrength = 0.4f)
+        assertEquals(t, DriftTuning.fromJson(t.toJson()))
+        val old = DriftTuning().toJson().apply { remove("rumbleEnabled"); remove("rumbleStrength") }
+        assertEquals(true, DriftTuning.fromJson(old).rumbleEnabled)
+    }
+
+    @Test
     fun driftTuning_roundTripKeepsAssistSettings() {
         val original = DriftTuning(
             outputScale = 0.8f,

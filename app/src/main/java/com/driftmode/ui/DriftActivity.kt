@@ -28,6 +28,9 @@ import com.driftmode.input.DriftInputLoop
 import com.driftmode.input.DriftTelemetry
 import com.driftmode.input.InputChannel
 import com.driftmode.input.PhysicalPad
+import com.driftmode.input.RumbleOutput
+import com.driftmode.input.VibrationParser
+import com.driftmode.input.VibrationReport
 import com.driftmode.input.WebRtcInputTransportSink
 import com.driftmode.latency.OsHints
 import com.driftmode.settings.DriftSettings
@@ -60,6 +63,7 @@ class DriftActivity : ComponentActivity() {
     private val telemetryReceiver = TelemetryReceiver()
     private val assistTelemetry = AssistTelemetry()
     private val telemetryLogger = TelemetryLogger()
+    private lateinit var rumble: RumbleOutput
 
     @Volatile private var inputChannel: InputChannel? = null
     private var peerManager: PeerManager? = null
@@ -83,6 +87,7 @@ class DriftActivity : ComponentActivity() {
         osHints.applyAll()
 
         clickAudio = CenterClickAudio().apply { init() }
+        rumble = RumbleOutput(this)
         driftEngine = DriftEngine()
         telemetry = DriftTelemetry()
         physicalPad = PhysicalPad(
@@ -185,6 +190,10 @@ class DriftActivity : ComponentActivity() {
             },
             onRttUpdated = { rtt ->
                 runOnUiThread { rttMs = rtt }
+            },
+            onInputMessage = { bytes ->
+                val report = VibrationReport()
+                if (VibrationParser.parse(bytes, bytes.size, report)) rumble.onReport(report)
             }
         )
         peerManager = pm
@@ -243,6 +252,7 @@ class DriftActivity : ComponentActivity() {
         inputLoop.stop()
         telemetryLogger.stop()
         telemetryReceiver.stop()
+        rumble.stop()
         peerManager?.releaseFactory()
         peerManager = null
         osHints.release()
@@ -255,6 +265,7 @@ class DriftActivity : ComponentActivity() {
         inputLoop.stop()
         telemetryLogger.stop()
         telemetryReceiver.stop()
+        rumble.stop()
         peerManager?.releaseFactory()
         peerManager = null
         osHints.release()

@@ -12,6 +12,7 @@ import kotlin.math.max
 object ForzaOffsets {
     const val PACKET_LENGTH = 324
     const val PACKET_LENGTH_SHORT = 323 // documented fields add up to 323 bytes
+    const val PACKET_LENGTH_MAX = 1500  // longer packets are assumed to keep the same leading layout
 
     const val IS_RACE_ON = 0            // S32
     const val TIMESTAMP_MS = 4          // U32
@@ -85,13 +86,14 @@ object ForzaPacket {
     }
 
     /**
-     * Parses [length] bytes of [buf] into [out]. Zero allocation, no locks. Accepts length 324 and
-     * 323, rejects everything else, and rejects packets whose consumed floats are NaN/Infinity.
+     * Parses [length] bytes of [buf] into [out]. Zero allocation, no locks. Accepts 323 up to 1500
+     * bytes (Horizon sends 324; a longer packet is assumed to keep the same leading layout and the
+     * debug screen's Speed check will show if it does not), rejects shorter or longer, and rejects packets whose consumed floats are NaN/Infinity.
      * On a non-OK result [out] must be treated as garbage (the receiver does not publish it).
      * [ForzaTelemetry.rxNs] and [ForzaTelemetry.seq] are left untouched.
      */
     fun parse(buf: ByteArray, length: Int, out: ForzaTelemetry): Int {
-        if (length != ForzaOffsets.PACKET_LENGTH && length != ForzaOffsets.PACKET_LENGTH_SHORT) return BAD_LENGTH
+        if (length < ForzaOffsets.PACKET_LENGTH_SHORT || length > ForzaOffsets.PACKET_LENGTH_MAX) return BAD_LENGTH
         if (buf.size < length) return BAD_LENGTH
 
         out.packetLength = length

@@ -111,13 +111,21 @@ class ForzaPacketTest {
     }
 
     @Test
-    fun parse_rejectsWrongLengths() {
+    fun parse_rejectsTooShortOrAbsurdLengths() {
         val out = ForzaTelemetry()
         assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(100), 100, out))
-        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(500), 500, out))
-        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 325, out))
         assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 322, out))
         assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 0, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(2000), 2000, out))
+    }
+
+    @Test
+    fun parse_longerPacketsKeepTheLeadingLayout() {
+        val out = ForzaTelemetry()
+        val long = ByteArray(331).also { System.arraycopy(PacketBuilder.typical(), 0, it, 0, 324) }
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(long, 331, out))
+        assertEquals(331, out.packetLength)
+        assertEquals(20f, out.vz, 0f)
     }
 
     @Test
@@ -163,7 +171,7 @@ class ForzaPacketTest {
             DatagramSocket().use { s ->
                 val addr = InetAddress.getByName("127.0.0.1")
                 val good = PacketBuilder.typical()
-                val bad = ByteArray(100)
+                val bad = ByteArray(100) // too short: rejected
                 s.send(DatagramPacket(bad, bad.size, addr, port))
                 for (i in 0 until 30) {
                     s.send(DatagramPacket(good, good.size, addr, port))

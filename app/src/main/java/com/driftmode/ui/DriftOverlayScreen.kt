@@ -72,6 +72,7 @@ import com.driftmode.settings.DriftSettings
 import com.driftmode.settings.SnapButtonOption
 import com.driftmode.settings.SteeringStick
 import com.driftmode.telemetry.NetInfo
+import com.driftmode.telemetry.ReceiverState
 import com.driftmode.telemetry.TelemetryReceiver
 import kotlin.math.PI
 import kotlin.math.cos
@@ -208,8 +209,17 @@ fun DriftOverlayScreen(
                         color = if (padConnected) Color(0xFF35D099) else Color(0xFFFF6B6B)
                     )
                     StatusPill(
-                        label = if (panel.live) "LIVE ${panel.pps} Hz" else "NO DATA",
-                        color = if (panel.live) Color(0xFF35D099) else Color(0xFF7D8A9C)
+                        label = when {
+                            panel.live -> "LIVE ${panel.pps} Hz"
+                            panel.receiverState == ReceiverState.ERROR -> "UDP ERROR"
+                            panel.rejected > 0L && panel.pps == 0 -> "BAD PACKET ${panel.packetLength}B"
+                            else -> "NO DATA"
+                        },
+                        color = when {
+                            panel.live -> Color(0xFF35D099)
+                            panel.receiverState == ReceiverState.ERROR || panel.rejected > 0L -> Color(0xFFFF6B6B)
+                            else -> Color(0xFF7D8A9C)
+                        }
                     )
                     StatusPill(
                         label = if (practiceMode) "PRACTICE" else linkStatus,
@@ -534,6 +544,12 @@ fun DriftOverlayScreen(
                         }
                     }
 
+                    SettingToggle("Controller vibration", tuning.rumbleEnabled, enabled) { v ->
+                        updateTuning { it.copy(rumbleEnabled = v) }
+                    }
+                    SettingSlider("Vibration Strength", "${(tuning.rumbleStrength * 100).roundToInt()}%", tuning.rumbleStrength, 0f..1f, enabled) { v ->
+                        updateTuning { it.copy(rumbleStrength = v) }
+                    }
                     AssistSettingsSection(
                         assist = tuning.assist,
                         enabled = enabled,

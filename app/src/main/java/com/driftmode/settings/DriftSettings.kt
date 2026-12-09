@@ -50,7 +50,9 @@ data class DriftTuning(
     val borderGlowEnabled: Boolean = true,
     val outputScale: Float = 1.0f,            // Final output gain after curve (0.25..1.5), for games with hot/soft steering
     val invertOutput: Boolean = false,        // Flip steering output direction (display stays unchanged)
-    val assist: AssistTuning = AssistTuning() // Telemetry Drift Assist (Stage 2), saved per preset
+    val assist: AssistTuning = AssistTuning(), // Telemetry Drift Assist (Stage 2), saved per preset
+    val rumbleEnabled: Boolean = true,        // Play the game's rumble on the controller
+    val rumbleStrength: Float = 1.0f          // 0..1 scale on rumble amplitude
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("maxRatePerSec", maxRatePerSec.toDouble())
@@ -73,6 +75,8 @@ data class DriftTuning(
         put("outputScale", outputScale.toDouble())
         put("invertOutput", invertOutput)
         put("assist", assist.toJson())
+        put("rumbleEnabled", rumbleEnabled)
+        put("rumbleStrength", rumbleStrength.toDouble())
     }
 
     companion object {
@@ -100,7 +104,9 @@ data class DriftTuning(
             borderGlowEnabled = obj.optBoolean("borderGlowEnabled", true),
             outputScale = obj.optDouble("outputScale", 1.0).toFloat().coerceIn(0.25f, 1.5f),
             invertOutput = obj.optBoolean("invertOutput", false),
-            assist = obj.optJSONObject("assist")?.let { AssistTuning.fromJson(it) } ?: AssistTuning()
+            assist = obj.optJSONObject("assist")?.let { AssistTuning.fromJson(it) } ?: AssistTuning(),
+            rumbleEnabled = obj.optBoolean("rumbleEnabled", true),
+            rumbleStrength = obj.optDouble("rumbleStrength", 1.0).toFloat().let { if (it.isFinite()) it.coerceIn(0f, 1f) else 1f }
         )
     }
 }

@@ -41,7 +41,8 @@ class PeerManager(
     private val onStatusChanged: (String) -> Unit = {},
     private val onError: (String) -> Unit = {},
     private val onHandshakeCompleted: () -> Unit = {},
-    private val onRttUpdated: (Float) -> Unit = {}
+    private val onRttUpdated: (Float) -> Unit = {},
+    private val onInputMessage: (ByteArray) -> Unit = {}
 ) {
     private var eglBase: EglBase? = null
     private var factory: PeerConnectionFactory? = null
@@ -189,6 +190,19 @@ class PeerManager(
             protocol = "1.0"
         })
         inputChannel = inDc
+        // Console -> client reports on the input channel (rumble / vibration)
+        inDc.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(buffer: DataChannel.Buffer) {
+                runCatching {
+                    val dup = buffer.data.duplicate()
+                    val bytes = ByteArray(dup.remaining())
+                    dup.get(bytes)
+                    onInputMessage(bytes)
+                }
+            }
+        })
         onInputChannelReady(inDc)
 
         val msgDc = pc.createDataChannel("message", DataChannel.Init().apply {

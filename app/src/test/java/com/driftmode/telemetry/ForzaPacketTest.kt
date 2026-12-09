@@ -225,7 +225,7 @@ class ForzaPacketTest {
         val rx = TelemetryReceiver()
         val port = 20551
         try {
-            rx.start(port)
+            rx.configure(port, "127.0.0.1")
             waitFor { rx.state == ReceiverState.LISTENING || rx.state == ReceiverState.ERROR }
             assertEquals(rx.errorMessage, ReceiverState.LISTENING, rx.state)
 
@@ -257,19 +257,19 @@ class ForzaPacketTest {
     fun receiver_restartsOnPortChangeAndRefusesReservedPorts() {
         val rx = TelemetryReceiver()
         try {
-            rx.start(20552)
+            rx.configure(20552, "127.0.0.1")
             waitFor { rx.state == ReceiverState.LISTENING }
-            rx.start(20553)
+            rx.configure(20553, "127.0.0.1")
             waitFor { rx.state == ReceiverState.LISTENING && rx.port == 20553 }
             assertEquals(20553, rx.port)
             // same port again is a no-op, still listening
-            rx.start(20553)
+            rx.configure(20553, "127.0.0.1")
             assertEquals(ReceiverState.LISTENING, rx.state)
 
-            rx.start(5250)
+            rx.configure(5250, "127.0.0.1")
             assertEquals(ReceiverState.ERROR, rx.state)
             assertTrue(rx.errorMessage.contains("5200"))
-            rx.start(80)
+            rx.configure(80, "127.0.0.1")
             assertEquals(ReceiverState.ERROR, rx.state)
         } finally {
             rx.stop()
@@ -281,7 +281,7 @@ class ForzaPacketTest {
         val blocker = DatagramSocket(20554)
         val rx = TelemetryReceiver()
         try {
-            rx.start(20554)
+            rx.configure(20554, "127.0.0.1")
             waitFor { rx.state != ReceiverState.STARTING }
             // SO_REUSEADDR on UDP may or may not allow sharing depending on the OS; either way no crash.
             assertTrue(rx.state == ReceiverState.ERROR || rx.state == ReceiverState.LISTENING)
@@ -296,7 +296,7 @@ class ForzaPacketTest {
         val rx = TelemetryReceiver()
         val port = 20562
         try {
-            rx.start(port)
+            rx.configure(port, "127.0.0.1")
             waitFor { rx.state == ReceiverState.LISTENING }
             DatagramSocket().use { s ->
                 val addr = InetAddress.getByName("127.0.0.1")
@@ -321,24 +321,12 @@ class ForzaPacketTest {
     }
 
     @Test
-    fun receiver_alsoListensOnProbePorts_andReportsWhichPortWasHit() {
+    fun receiver_refusesToStartWithoutTypedIp() {
         val rx = TelemetryReceiver()
-        val port = 20563
         try {
-            rx.start(port)
-            waitFor { rx.state == ReceiverState.LISTENING }
-            waitFor { rx.probePortsBound > 0 }
-            if (rx.probePortsBound == 0) return // every probe port busy on this machine: nothing to test
-            val target = rx.boundProbePorts().first()
-            DatagramSocket().use { s ->
-                val b = PacketBuilder.typical()
-                s.send(DatagramPacket(b, b.size, InetAddress.getByName("127.0.0.1"), target))
-            }
-            waitFor { rx.externalCount >= 1 }
-            assertEquals(1L, rx.externalCount)
-            assertEquals(target, rx.lastExternalPort)
-            assertEquals(20f, rx.latest.vz, 0f)
-            assertEquals(port, rx.port) // configured port unchanged
+            rx.start(20565)
+            assertEquals(ReceiverState.ERROR, rx.state)
+            assertTrue(rx.errorMessage.contains("Phone IP"))
         } finally {
             rx.stop()
         }
@@ -346,15 +334,16 @@ class ForzaPacketTest {
 
     @Test
     fun receiver_probePortsCanBeSwitchedOff() {
+        val before = TelemetryReceiver.listenOnExtraPorts
         TelemetryReceiver.listenOnExtraPorts = false
         val rx = TelemetryReceiver()
         try {
-            rx.start(20564)
+            rx.configure(20564, "127.0.0.1")
             waitFor { rx.state == ReceiverState.LISTENING }
             Thread.sleep(150)
             assertEquals(0, rx.probePortsBound)
         } finally {
-            TelemetryReceiver.listenOnExtraPorts = true
+            TelemetryReceiver.listenOnExtraPorts = before
             rx.stop()
         }
     }
@@ -381,10 +370,10 @@ class ReceiverSelfTestTest {
     fun selfTest_reportsLoopbackAndCountsDatagrams() {
         val rx = TelemetryReceiver()
         try {
-            rx.start(20561)
+            rx.configure(20561, "127.0.0.1")
             val end = System.currentTimeMillis() + 3000
             while (rx.state != ReceiverState.LISTENING && System.currentTimeMillis() < end) Thread.sleep(10)
-            assertEquals("0.0.0.0:20561", rx.boundTo)
+            assertEquals("127.0.0.1:20561", rx.boundTo)
             assertEquals(0L, rx.receivedCount)
             rx.selfTest(emptyList())
             assertTrue(rx.selfTestResult, rx.selfTestResult.contains("127.0.0.1: OK"))

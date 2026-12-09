@@ -1,11 +1,16 @@
 package com.driftmode.ui
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
+import android.provider.Settings
 import android.webkit.CookieManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -25,6 +30,7 @@ import com.driftmode.settings.DriftSettings
 import com.driftmode.stream.HomeConsoleSource
 import com.driftmode.stream.StreamSession
 import com.driftmode.util.Diag
+import com.driftmode.util.PermissionGate
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity() {
@@ -38,6 +44,38 @@ class MainActivity : ComponentActivity() {
     private var busy by mutableStateOf(false)
     private val signInGeneration = AtomicLong(0L)
 
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            for ((perm, granted) in results) {
+                Diag.log("permission $perm: ${if (granted) "granted" else "denied"}")
+            }
+            if (results.values.any { !it }) {
+                Toast.makeText(
+                    this,
+                    "Some permissions were denied. You can allow them in Android Settings > Apps > DriftMode.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            askBatteryExemptionOnce()
+        }
+
+    /**
+     * Asks (once per install) to be exempt from battery optimisation so Android does not throttle the
+     * network or the app while it listens for telemetry. Uses the system's own yes/no dialog.
+     */
+    private fun askBatteryExemptionOnce() {
+        runCatching {
+            val prefs = getSharedPreferences("driftmode_boot", Context.MODE_PRIVATE)
+            if (prefs.getBoolean("battery_asked", false)) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            if (pm.isIgnoringBatteryOptimizations(packageName)) return
+            prefs.edit().putBoolean("battery_asked", true).apply()
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            )
+        }
+    }
+
     private lateinit var auth: XboxAuth
     private lateinit var streamSession: StreamSession
 
@@ -45,6 +83,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         DriftSettings.init(this)
+        if (savedInstanceState == null) {
+            // Ask on every launch for whatever is still missing; already-granted permissions are skipped.
+            val missing = PermissionGate.missing(this)
+            if (missing.isNotEmpty()) permissionLauncher.launch(missing) else askBatteryExemptionOnce()
+        }
         auth = XboxAuth(this)
         streamSession = StreamSession(auth)
 

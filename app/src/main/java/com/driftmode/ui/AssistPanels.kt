@@ -1,5 +1,10 @@
 package com.driftmode.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Build
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -332,6 +338,16 @@ private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () 
         Text("3. Data Out IP Address: ${ip ?: "the phone IP above"}.", color = Muted, fontSize = 11.sp)
         Text("4. Data Out IP Port: $port.", color = Muted, fontSize = 11.sp)
         Text("5. Drive. The chip at the top should say LIVE.", color = Muted, fontSize = 11.sp)
+        val broadcastIp = best?.broadcast
+        if (broadcastIp != null) {
+            Text(
+                "Still nothing? Also try $broadcastIp as the Data Out IP Address. That is this network's " +
+                    "broadcast address: the phone receives it whatever its own address is. Check the " +
+                    "Xbox's own Gateway (Settings > General > Network settings > Advanced settings) " +
+                    "matches the Phone IP above.",
+                color = Muted, fontSize = 11.sp
+            )
+        }
         if (best?.kind == NetInfo.Kind.HOTSPOT) {
             Text(
                 "Hotspot setup: the Xbox is connected to this phone's hotspot, so the phone's hotspot " +
@@ -351,8 +367,29 @@ private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () 
     }
 }
 
+/** Puts a plain-text summary of the network / receiver state on the clipboard so it can be pasted into a message. */
+private fun copyReport(context: Context, p: AssistPanelState) {
+    val sb = StringBuilder()
+    sb.append("DriftMode UDP report\n")
+    sb.append("device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
+    sb.append("receiver: ${p.receiverState.name}  bound ${p.boundTo.ifEmpty { "-" }}  port ${p.port}  extra ports ${p.extraPortsBound}\n")
+    if (p.error.isNotEmpty()) sb.append("error: ${p.error}\n")
+    sb.append("datagrams from outside: ${p.external}  total incl. self-test: ${p.received}\n")
+    sb.append("last from: ${p.lastExternalSender.ifEmpty { "-" }}  len ${p.lastExternalLength}  on port ${p.lastExternalPort}\n")
+    sb.append("accepted: ${p.accepted}  rejected: ${p.rejected} ${p.lastReject}\n")
+    sb.append("self-test: ${p.selfTest.ifEmpty { "-" }}\n")
+    for (c in NetInfo.candidates()) {
+        sb.append("offered: ${c.iface} ${c.ip} (${c.kind.label}) broadcast ${c.broadcast ?: "-"}\n")
+    }
+    for (line in NetInfo.describeAll()) sb.append(line).append('\n')
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+    cm?.setPrimaryClip(ClipData.newPlainText("DriftMode report", sb.toString()))
+    Toast.makeText(context, "Report copied", Toast.LENGTH_SHORT).show()
+}
+
 @Composable
 private fun DebugPanel(p: AssistPanelState, onSelfTest: () -> Unit) {
+    val context = LocalContext.current
     var ifaces by remember { mutableStateOf(NetInfo.describeAll()) }
     Column(
         modifier = Modifier
@@ -396,6 +433,10 @@ private fun DebugPanel(p: AssistPanelState, onSelfTest: () -> Unit) {
                 onClick = { ifaces = NetInfo.describeAll() },
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
             ) { Text("Refresh interfaces", fontSize = 11.sp) }
+            OutlinedButton(
+                onClick = { copyReport(context, p) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) { Text("Copy report", fontSize = 11.sp) }
         }
         if (p.selfTest.isNotEmpty()) Mono("self-test: ${p.selfTest}", if (p.selfTest.contains("NO")) Bad else Good)
         for (line in ifaces) Mono(line, Muted)

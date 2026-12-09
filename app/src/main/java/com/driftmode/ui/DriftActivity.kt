@@ -1,5 +1,7 @@
 package com.driftmode.ui
 
+import android.content.Context
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.SystemClock
 import android.widget.Toast
@@ -38,6 +40,7 @@ import com.driftmode.settings.ResolutionTier
 import com.driftmode.stream.HomeConsoleSource
 import com.driftmode.stream.PeerManager
 import com.driftmode.stream.StreamSession
+import com.driftmode.telemetry.NetInfo
 import com.driftmode.telemetry.TelemetryReceiver
 import com.driftmode.util.Diag
 import java.text.SimpleDateFormat
@@ -67,6 +70,9 @@ class DriftActivity : ComponentActivity() {
 
     @Volatile private var inputChannel: InputChannel? = null
     private var peerManager: PeerManager? = null
+
+    private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile private var netWatchRunning = false
 
     private var lastBackMs = 0L
     private var linkStatus by mutableStateOf("Connecting...")
@@ -107,6 +113,7 @@ class DriftActivity : ComponentActivity() {
         // Forza "Data Out" listener: runs from the start so the chip / debug screen can be checked
         // before any steering is changed. The overlay restarts it when the port setting changes.
         telemetryReceiver.start(DriftSettings.tuning.assist.telemetryPort)
+        startNetWatch()
 
         val practiceMode = intent.getBooleanExtra(EXTRA_PRACTICE_MODE, false)
         if (practiceMode) {
@@ -252,7 +259,54 @@ class DriftActivity : ComponentActivity() {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    /**
+     * Keeps the UDP listener healthy while the hotspot is switched on/off or changes address:
+     * holds a Wi-Fi multicast lock (some chipsets drop broadcast/multicast UDP without one) and restarts the
+     * listener whenever the phone's set of addresses changes, so no socket stays tied to a dead interface.
+     */
+    private fun startNetWatch() {
+        runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = wm?.createMulticastLock("DriftMode:Udp")
+            lock?.setReferenceCounted(false)
+            lock?.acquire()
+            multicastLock = lock
+        }
+        if (netWatchRunning) return
+        netWatchRunning = true
+        val t = Thread {
+            var last = NetInfo.signature()
+            while (netWatchRunning) {
+                try {
+                    Thread.sleep(3000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!netWatchRunning) break
+                val now = NetInfo.signature()
+                if (now != last) {
+                    last = now
+                    Diag.log("phone addresses changed, restarting telemetry listener")
+                    telemetryReceiver.restart()
+                }
+            }
+        }
+        t.isDaemon = true
+        t.name = "net-watch"
+        t.start()
+    }
+
+    private fun stopNetWatch() {
+        netWatchRunning = false
+        runCatching {
+            val lock = multicastLock
+            if (lock != null && lock.isHeld) lock.release()
+        }
+        multicastLock = null
+    }
+
     private fun leaveDriftMode() {
+        stopNetWatch()
         inputLoop.stop()
         telemetryLogger.stop()
         telemetryReceiver.stop()
@@ -266,6 +320,7 @@ class DriftActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopNetWatch()
         inputLoop.stop()
         telemetryLogger.stop()
         telemetryReceiver.stop()

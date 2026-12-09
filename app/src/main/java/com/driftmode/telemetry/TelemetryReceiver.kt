@@ -199,6 +199,20 @@ class TelemetryReceiver {
         state = ReceiverState.STOPPED
     }
 
+    /**
+     * Closes every socket and binds them again on the current port. Used when the phone's addresses change
+     * (hotspot switched off/on) so no socket is left attached to an interface that went away. Does nothing
+     * if the receiver was never started. Blocks up to about a second: never call it on the UI thread.
+     */
+    @Synchronized
+    fun restart() {
+        val p = port
+        if (p == 0) return
+        stopInternal()
+        state = ReceiverState.STOPPED
+        start(p)
+    }
+
     private fun stopInternal() {
         val w = worker
         worker = null

@@ -37,4 +37,18 @@ class NetInfoTest {
     fun rank_onlyMobileData_givesNothing() {
         assertEquals(emptyList<NetInfo.Candidate>(), NetInfo.rank(listOf("rmnet_data0" to "10.1.2.3")))
     }
+
+    @Test
+    fun classify_bridgedHotspotNames() {
+        assertEquals(NetInfo.Kind.HOTSPOT, NetInfo.classify("ap_br_swlan0"))
+        assertEquals(NetInfo.Kind.HOTSPOT, NetInfo.classify("ap_br_wlan1"))
+    }
+
+    @Test
+    fun broadcastOf_worksOutTheSubnetBroadcast() {
+        assertEquals("192.168.43.255", NetInfo.broadcastOf("192.168.43.1", 24))
+        assertEquals("10.1.255.255", NetInfo.broadcastOf("10.1.2.1", 16))
+        assertNull(NetInfo.broadcastOf("192.168.43.1", 0))
+        assertNull(NetInfo.broadcastOf("not-an-ip", 24))
+    }
 }

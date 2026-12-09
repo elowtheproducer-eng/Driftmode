@@ -99,7 +99,7 @@ fun DriftOverlayScreen(
     telemetryReceiver: TelemetryReceiver,
     assistTelemetry: AssistTelemetry,
     telemetryLogger: TelemetryLogger,
-    onTelemetryPortChanged: (Int) -> Unit,
+    onTelemetryPortChanged: (Int, String) -> Unit,
     onRecordToggle: (Boolean) -> Unit,
     onSelfTest: () -> Unit
 ) {
@@ -125,8 +125,8 @@ fun DriftOverlayScreen(
     BackHandler(enabled = showSettings) { showSettings = false }
 
     // Keep the Forza Data Out listener on the port of the active preset (idempotent for the same port)
-    LaunchedEffect(tuning.assist.telemetryPort) {
-        onTelemetryPortChanged(tuning.assist.telemetryPort)
+    LaunchedEffect(tuning.assist.telemetryPort, tuning.assist.telemetryBindIp) {
+        onTelemetryPortChanged(tuning.assist.telemetryPort, tuning.assist.telemetryBindIp)
     }
 
     // Passive 60/120fps display readback off the input thread

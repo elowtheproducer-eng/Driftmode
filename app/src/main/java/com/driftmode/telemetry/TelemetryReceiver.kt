@@ -44,7 +44,7 @@ class TelemetryReceiver {
         private const val HEX_BYTES = 24
 
         /** Switch for the extra listening ports below. */
-        @JvmField @Volatile var listenOnExtraPorts: Boolean = true
+        @JvmField @Volatile var listenOnExtraPorts: Boolean = false
 
         /** Ports people commonly type into Forza / telemetry tools. The configured port is always listened on too. */
         @JvmField val PROBE_PORTS: IntArray = intArrayOf(
@@ -101,6 +101,10 @@ class TelemetryReceiver {
     @Volatile var selfTestResult: String = ""
         private set
 
+    /** Phone IPv4 address typed by the user. Empty = listen on every interface. */
+    @Volatile var bindIp: String = ""
+        private set
+
     @Volatile private var selfPort: Int = 0
     private var worker: Worker? = null
     private val probes = CopyOnWriteArrayList<Worker>()
@@ -144,6 +148,11 @@ class TelemetryReceiver {
             } else {
                 "Port must be ${AssistTuning.MIN_PORT}-${AssistTuning.MAX_PORT}"
             }
+            return
+        }
+        if (bindIp.isEmpty()) {
+            state = ReceiverState.ERROR
+            errorMessage = "Type the phone IP in settings (Phone IP). Nothing is chosen automatically."
             return
         }
         state = ReceiverState.STARTING
@@ -193,6 +202,18 @@ class TelemetryReceiver {
             selfPort = 0
         }
         selfTestResult = sb.toString().trim()
+    }
+
+    /** Sets port and the optional phone IP to listen on (typed by the user). Restarts only when something changed. */
+    @Synchronized
+    fun configure(newPort: Int, newBindIp: String) {
+        val b = newBindIp.trim()
+        if (b != bindIp) {
+            bindIp = b
+            stopInternal()
+            state = ReceiverState.STOPPED
+        }
+        start(newPort)
     }
 
     @Synchronized
@@ -374,39 +395,16 @@ class TelemetryReceiver {
 
         override fun run() {
             val sock: DatagramSocket = try {
-                // Plain wildcard UDP socket: the standard way on Android, receives IPv4 from the router/hotspot.
-                // (The earlier IPv4-only channel was refused by Android with "Unsupported address type".)
-                // If that ever fails, try an IPv4 channel bound to 0.0.0.0 as a second option.
-                var made: DatagramSocket? = null
-                var firstError: Exception? = null
-                try {
-                    val s = DatagramSocket(null)
-                    socket = s
-                    s.reuseAddress = true
-                    runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                    s.bind(InetSocketAddress(workerPort))
-                    made = s
-                } catch (e1: Exception) {
-                    firstError = e1
-                    runCatching { socket?.close() }
-                    socket = null
+                // Binds exactly the IP and port typed by the user. No fallback, no guessing.
+                val typedIp = bindIp
+                if (!Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(typedIp)) {
+                    throw IllegalArgumentException("'$typedIp' is not a valid IPv4 address")
                 }
-                if (made == null) {
-                    try {
-                        val any4 = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
-                        val ch = DatagramChannel.open(StandardProtocolFamily.INET)
-                        channel = ch
-                        val s = ch.socket()
-                        socket = s
-                        s.reuseAddress = true
-                        runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                        s.bind(InetSocketAddress(any4, workerPort))
-                        made = s
-                    } catch (e2: Exception) {
-                        throw firstError ?: e2
-                    }
-                }
-                val s = made!!
+                val s = DatagramSocket(null)
+                socket = s
+                s.reuseAddress = true
+                runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
+                s.bind(InetSocketAddress(InetAddress.getByName(typedIp), workerPort))
                 s.soTimeout = if (primary) SOCKET_TIMEOUT_MS else PROBE_TIMEOUT_MS
                 s
             } catch (e: Exception) {
@@ -424,7 +422,7 @@ class TelemetryReceiver {
             }
             bound = true
             if (primary) {
-                boundTo = "0.0.0.0:$workerPort"
+                boundTo = "$bindIp:$workerPort"
                 state = ReceiverState.LISTENING
                 startProbes(this)
             } else {

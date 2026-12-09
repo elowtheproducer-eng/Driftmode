@@ -24,6 +24,7 @@ data class AssistTuning(
     val maxDriftAngleDeg: Float = DEFAULT_MAX_ANGLE_DEG, // 15..60
     val smoothness: Float = DEFAULT_SMOOTHNESS,          // 0..1 (shown as 0..100%)
     val telemetryPort: Int = DEFAULT_PORT,               // 1024..65535, never 5200..5300
+    val telemetryBindIp: String = "",                    // phone IPv4 typed by the user, empty = all interfaces
     val kff: Float = DEFAULT_KFF,                        // per rad (advanced)
     val kp: Float = DEFAULT_KP,                          // per rad (advanced)
     val kd: Float = DEFAULT_KD,                          // seconds (advanced)
@@ -36,6 +37,7 @@ data class AssistTuning(
         put("maxDriftAngleDeg", maxDriftAngleDeg.toDouble())
         put("smoothness", smoothness.toDouble())
         put("telemetryPort", telemetryPort)
+        put("telemetryBindIp", telemetryBindIp)
         put("kff", kff.toDouble())
         put("kp", kp.toDouble())
         put("kd", kd.toDouble())
@@ -79,6 +81,7 @@ data class AssistTuning(
                 smoothness = finiteOr(obj.optDouble("smoothness", DEFAULT_SMOOTHNESS.toDouble()), DEFAULT_SMOOTHNESS.toDouble())
                     .toFloat().coerceIn(0f, 1f),
                 telemetryPort = if (isPortAllowed(port)) port else DEFAULT_PORT,
+                telemetryBindIp = obj.optString("telemetryBindIp", "").trim(),
                 kff = finiteOr(obj.optDouble("kff", DEFAULT_KFF.toDouble()), DEFAULT_KFF.toDouble())
                     .toFloat().coerceIn(0f, 3f),
                 kp = finiteOr(obj.optDouble("kp", DEFAULT_KP.toDouble()), DEFAULT_KP.toDouble())

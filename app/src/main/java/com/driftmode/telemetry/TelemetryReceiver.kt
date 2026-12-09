@@ -15,18 +15,16 @@ import java.util.concurrent.CopyOnWriteArrayList
 enum class ReceiverState { STOPPED, STARTING, LISTENING, ERROR }
 
 /**
- * Listens for Forza "Data Out" UDP packets and publishes each usable packet into a ring of
- * preallocated [ForzaTelemetry] buffers with a single volatile swap (same idea as DriftTelemetry).
+ * Listens for racing game "Data Out" UDP telemetry packets and publishes each usable packet into a
+ * ring of preallocated [ForzaTelemetry] buffers with a single volatile swap.
  * The input thread only ever reads [latest]; it never blocks on this class.
  *
- * Besides the configured port it also listens on a handful of common alternative ports
- * ([PROBE_PORTS]) so a wrong port typed into Forza still produces data; [lastExternalPort] says which
- * port the last packet really arrived on. Set [listenOnExtraPorts] to false to turn that off.
+ * By default ([bindIp] empty), binds to IPv4 wildcard `0.0.0.0` so packets arriving on Wi-Fi,
+ * hotspot, or broadcast are all received regardless of interface. If [bindIp] is specified and
+ * fails to bind (e.g. IP changed), falls back to `0.0.0.0` instead of failing.
  *
- * Every datagram is counted, whatever its size, and anything long enough to hold the velocity fields
- * is accepted (see [ForzaPacket.parse]). Datagrams sent by this app's own self-test are counted in
- * [receivedCount] but are never published and never counted in [externalCount], so they cannot be
- * mistaken for the Xbox.
+ * Besides the configured port it also listens on common Xbox racing game UDP ports ([PROBE_PORTS])
+ * when [listenOnExtraPorts] is true; [lastExternalPort] says which port the last packet arrived on.
  *
  * Never throws on socket problems: they are reported through [state] and [errorMessage].
  */
@@ -42,13 +40,15 @@ class TelemetryReceiver {
         private const val PROBE_JOIN_MS = 100L
         private const val SAMPLE_INTERVAL_NS = 500_000_000L
         private const val HEX_BYTES = 24
+        private val WILDCARD_IPV4: InetAddress = InetAddress.getByAddress(byteArrayOf(0, 0, 0, 0))
+        private val IPV4_REGEX = Regex("""\d{1,3}(\.\d{1,3}){3}""")
 
         /** Switch for the extra listening ports below. */
-        @JvmField @Volatile var listenOnExtraPorts: Boolean = false
+        @JvmField @Volatile var listenOnExtraPorts: Boolean = true
 
-        /** Ports people commonly type into Forza / telemetry tools. The configured port is always listened on too. */
+        /** Common Xbox Series X racing game telemetry ports. The configured port is always listened on too. */
         @JvmField val PROBE_PORTS: IntArray = intArrayOf(
-            20440, 9999, 8888, 8000, 7777, 6000, 5555, 5400, 4444, 1234, 12345, 10000, 20777, 4843, 9000, 30000, 50000
+            20440, 20777, 20778, 5606, 9999, 8888, 8000, 7777, 6000, 5555, 5400, 4444, 1234, 12345, 10000, 4843, 9000, 30000, 50000
         )
     }
 
@@ -101,7 +101,7 @@ class TelemetryReceiver {
     @Volatile var selfTestResult: String = ""
         private set
 
-    /** Phone IPv4 address typed by the user. Empty = listen on every interface. */
+    /** Optional phone IPv4 address typed by the user. Empty = listen on every interface (0.0.0.0). */
     @Volatile var bindIp: String = ""
         private set
 
@@ -150,11 +150,6 @@ class TelemetryReceiver {
             }
             return
         }
-        if (bindIp.isEmpty()) {
-            state = ReceiverState.ERROR
-            errorMessage = "Type the phone IP in settings (Phone IP). Nothing is chosen automatically."
-            return
-        }
         state = ReceiverState.STARTING
         errorMessage = ""
         val w = Worker(newPort, primary = true, owner = null)
@@ -183,7 +178,8 @@ class TelemetryReceiver {
         try {
             DatagramSocket().use { s ->
                 selfPort = s.localPort
-                for (target in listOf("127.0.0.1") + localIps) {
+                val targets = (listOf("127.0.0.1") + localIps).distinct()
+                for (target in targets) {
                     val before = receivedCount
                     val ok = try {
                         s.send(DatagramPacket(payload, payload.size, InetAddress.getByName(target), p))
@@ -204,7 +200,7 @@ class TelemetryReceiver {
         selfTestResult = sb.toString().trim()
     }
 
-    /** Sets port and the optional phone IP to listen on (typed by the user). Restarts only when something changed. */
+    /** Sets port and the optional phone IP to listen on. Empty IP = all interfaces (0.0.0.0). */
     @Synchronized
     fun configure(newPort: Int, newBindIp: String) {
         val b = newBindIp.trim()
@@ -224,8 +220,8 @@ class TelemetryReceiver {
 
     /**
      * Closes every socket and binds them again on the current port. Used when the phone's addresses change
-     * (hotspot switched off/on) so no socket is left attached to an interface that went away. Does nothing
-     * if the receiver was never started. Blocks up to about a second: never call it on the UI thread.
+     * (Wi-Fi/hotspot switched off/on) so no socket is left attached to an interface that went away.
+     * Does nothing if the receiver was never started. Blocks up to about a second: never call on UI thread.
      */
     @Synchronized
     fun restart() {
@@ -241,7 +237,7 @@ class TelemetryReceiver {
         worker = null
         if (w != null) {
             w.alive = false
-            runCatching { w.socket?.close() } // unblocks receive()
+            runCatching { w.socket?.close() }
             runCatching { w.channel?.close() }
         }
         val ps = probes.toList()
@@ -315,8 +311,6 @@ class TelemetryReceiver {
         val own = isOwnSelfTest(from, fromPort)
         synchronized(rxLock) {
             val now = System.nanoTime()
-            // Counters are bumped last on purpose: a reader that sees receivedCount / externalCount go up
-            // (tests and the debug screen poll them without the lock) also sees the fields set before it.
             if (now - lastSenderNs > SAMPLE_INTERVAL_NS) {
                 lastSenderNs = now
                 lastSender = "${from?.hostAddress}:$fromPort"
@@ -380,6 +374,16 @@ class TelemetryReceiver {
         }
     }
 
+    private fun openUdpSocket(): Pair<DatagramChannel?, DatagramSocket> {
+        return try {
+            val ch = DatagramChannel.open(StandardProtocolFamily.INET)
+            val s = ch.socket()
+            ch to s
+        } catch (_: Exception) {
+            null to DatagramSocket(null)
+        }
+    }
+
     private inner class Worker(
         val workerPort: Int,
         private val primary: Boolean,
@@ -394,17 +398,30 @@ class TelemetryReceiver {
         private fun running(): Boolean = alive && (owner == null || owner.alive)
 
         override fun run() {
+            var resolvedBoundLabel = "0.0.0.0:$workerPort"
             val sock: DatagramSocket = try {
-                // Binds exactly the IP and port typed by the user. No fallback, no guessing.
-                val typedIp = bindIp
-                if (!Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(typedIp)) {
-                    throw IllegalArgumentException("'$typedIp' is not a valid IPv4 address")
-                }
-                val s = DatagramSocket(null)
+                val (ch, s) = openUdpSocket()
+                channel = ch
                 socket = s
                 s.reuseAddress = true
+                runCatching { s.broadcast = true }
                 runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
-                s.bind(InetSocketAddress(InetAddress.getByName(typedIp), workerPort))
+
+                val typedIp = bindIp
+                if (typedIp.isNotEmpty() && IPV4_REGEX.matches(typedIp)) {
+                    try {
+                        s.bind(InetSocketAddress(InetAddress.getByName(typedIp), workerPort))
+                        resolvedBoundLabel = "$typedIp:$workerPort"
+                    } catch (_: Exception) {
+                        // Typed IP is not owned by any local interface (or changed via DHCP):
+                        // fall back to 0.0.0.0 so we still receive packets.
+                        s.bind(InetSocketAddress(WILDCARD_IPV4, workerPort))
+                        resolvedBoundLabel = "0.0.0.0:$workerPort"
+                    }
+                } else {
+                    s.bind(InetSocketAddress(WILDCARD_IPV4, workerPort))
+                    resolvedBoundLabel = "0.0.0.0:$workerPort"
+                }
                 s.soTimeout = if (primary) SOCKET_TIMEOUT_MS else PROBE_TIMEOUT_MS
                 s
             } catch (e: Exception) {
@@ -418,11 +435,12 @@ class TelemetryReceiver {
             }
             if (!running()) {
                 runCatching { sock.close() }
+                runCatching { channel?.close() }
                 return
             }
             bound = true
             if (primary) {
-                boundTo = "$bindIp:$workerPort"
+                boundTo = resolvedBoundLabel
                 state = ReceiverState.LISTENING
                 startProbes(this)
             } else {

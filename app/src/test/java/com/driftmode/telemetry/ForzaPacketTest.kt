@@ -321,15 +321,61 @@ class ForzaPacketTest {
     }
 
     @Test
-    fun receiver_refusesToStartWithoutTypedIp() {
+    fun receiver_startsOnWildcardWithoutTypedIp() {
         val rx = TelemetryReceiver()
         try {
             rx.start(20565)
-            assertEquals(ReceiverState.ERROR, rx.state)
-            assertTrue(rx.errorMessage.contains("Phone IP"))
+            waitFor { rx.state == ReceiverState.LISTENING || rx.state == ReceiverState.ERROR }
+            assertEquals(rx.errorMessage, ReceiverState.LISTENING, rx.state)
+            assertEquals("0.0.0.0:20565", rx.boundTo)
         } finally {
             rx.stop()
         }
+    }
+
+    @Test
+    fun parse_f1CarTelemetryAndMotionPackets() {
+        // F1 2024 Car Telemetry (packetFormat=2024, packetId=6)
+        val pkt = ByteArray(1352)
+        val bb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putShort(0, 2024.toShort())
+        pkt[6] = 6 // packetId = Car Telemetry
+        bb.putFloat(15, 12.5f) // sessionTime
+        pkt[27] = 0 // playerCarIndex
+        val base = 29
+        bb.putShort(base, 108.toShort()) // 108 km/h = 30 m/s
+        bb.putFloat(base + 2, 0.8f) // throttle
+        bb.putFloat(base + 6, -0.5f) // steer
+        bb.putFloat(base + 10, 0.2f) // brake
+        pkt[base + 14] = 50 // clutch 50%
+        pkt[base + 15] = 4 // gear 4
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(pkt, pkt.size, out))
+        assertEquals(1, out.raceOn)
+        assertEquals(30f, out.speed, 0.05f)
+        assertEquals(-64, out.steer)
+        assertEquals(4, out.gear)
+    }
+
+    @Test
+    fun parse_dirtRally264BytePacket() {
+        val pkt = ByteArray(264)
+        val bb = ByteBuffer.wrap(pkt).order(ByteOrder.LITTLE_ENDIAN)
+        bb.putFloat(0, 42.5f) // TotalTime
+        bb.putFloat(28, 25f)  // Speed m/s
+        bb.putFloat(32, 25f)  // World Vel X
+        bb.putFloat(44, 0f); bb.putFloat(48, 0f); bb.putFloat(52, 1f) // Right = +Z
+        bb.putFloat(56, 1f); bb.putFloat(60, 0f); bb.putFloat(64, 0f) // Forward = +X
+        bb.putFloat(116, 1.0f) // Throttle
+        bb.putFloat(120, 0.5f) // Steer
+        bb.putFloat(132, 3.0f) // Gear
+        val out = ForzaTelemetry()
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(pkt, pkt.size, out))
+        assertEquals(1, out.raceOn)
+        assertEquals(25f, out.speed, 0.01f)
+        assertEquals(25f, out.vz, 0.01f)
+        assertEquals(64, out.steer)
+        assertEquals(3, out.gear)
     }
 
     @Test

@@ -263,13 +263,13 @@ internal fun AssistSettingsSection(
             Text(portProblem, color = Bad, fontSize = 11.sp)
         }
 
-        // Phone IP, typed by hand (what you put into the Xbox as Data Out IP). Empty = listen on every interface.
+        // Optional bind IP. Empty = listen on all interfaces (0.0.0.0), which receives Wi-Fi, hotspot, and broadcast.
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Phone IP", color = Color.White, fontSize = 12.sp)
+            Text("Bind IP (optional)", color = Color.White, fontSize = 12.sp)
             OutlinedTextField(
                 value = ipText,
                 onValueChange = { raw ->
@@ -280,18 +280,21 @@ internal fun AssistSettingsSection(
                 },
                 singleLine = true,
                 enabled = enabled,
-                placeholder = { Text("empty = all", fontSize = 11.sp) },
+                placeholder = { Text("empty = all (0.0.0.0)", fontSize = 11.sp) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.weight(1f)
             )
         }
         if (ipText.isNotEmpty() && !Regex("""\d{1,3}(\.\d{1,3}){3}""").matches(ipText)) {
-            Text("Type the full address, like 192.168.1.50", color = Bad, fontSize = 11.sp)
+            Text("Type the full address, like 192.168.1.50 (or leave empty for all)", color = Bad, fontSize = 11.sp)
         }
 
-        SettingToggle("Setup card (Xbox steps)", showSetup, true) { showSetup = it }
+        SettingToggle("Setup card (Xbox steps)", showSetup, true) {
+            showSetup = it
+            if (it) onRefreshIp()
+        }
         if (showSetup) {
-            SetupCard(port = assist.telemetryPort, manualIp = assist.telemetryBindIp)
+            SetupCard(port = assist.telemetryPort, manualIp = assist.telemetryBindIp, nets = nets, onRefreshIp = onRefreshIp)
         }
 
         SettingToggle("Debug screen", showDebug, true) { showDebug = it }
@@ -324,8 +327,15 @@ internal fun AssistSettingsSection(
 }
 
 @Composable
-private fun SetupCard(port: Int, manualIp: String) {
-    val ip = manualIp.ifEmpty { null }
+private fun SetupCard(
+    port: Int,
+    manualIp: String,
+    nets: List<NetInfo.Candidate>,
+    onRefreshIp: () -> Unit
+) {
+    val context = LocalContext.current
+    val detectedIp = nets.firstOrNull()?.ip
+    val targetIp = manualIp.ifEmpty { detectedIp }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -335,15 +345,36 @@ private fun SetupCard(port: Int, manualIp: String) {
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Text("Forza Horizon 6 setup", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-        Mono("Phone IP:  ${ip ?: "not typed yet"}", if (ip != null) Good else Bad)
+        Text("Xbox Series X UDP Telemetry Setup", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        if (nets.isEmpty()) {
+            Mono("Phone IP:  ${manualIp.ifEmpty { "not detected (check Wi-Fi)" }}", if (manualIp.isNotEmpty()) Good else Bad)
+        } else {
+            for (c in nets) {
+                Mono("Phone (${c.kind.label}):  ${c.ip}", Good)
+            }
+        }
         Mono("Port:      $port", Good)
-        Text("1. On the Xbox open Settings > HUD and Gameplay.", color = Muted, fontSize = 11.sp)
-        Text("2. Data Out: On.", color = Muted, fontSize = 11.sp)
-        Text("3. Data Out IP Address: ${ip ?: "the Phone IP you typed"}.", color = Muted, fontSize = 11.sp)
-        Text("4. Data Out IP Port: $port.", color = Muted, fontSize = 11.sp)
-        Text("5. Drive. The chip at the top should say LIVE.", color = Muted, fontSize = 11.sp)
-        Text("Both values are exactly what you typed. The app never picks an address or port on its own.", color = Muted, fontSize = 11.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (targetIp != null) {
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("Phone IP", targetIp))
+                        Toast.makeText(context, "Copied $targetIp", Toast.LENGTH_SHORT).show()
+                    },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                ) { Text("Copy IP", fontSize = 11.sp) }
+            }
+            OutlinedButton(
+                onClick = onRefreshIp,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) { Text("Refresh IP", fontSize = 11.sp) }
+        }
+        Text("1. In your game on Xbox (Forza Horizon 4/5/6, Forza Motorsport, F1, DiRT/WRC): open Telemetry / Data Out settings.", color = Muted, fontSize = 11.sp)
+        Text("2. Set Data Out / UDP Telemetry: On.", color = Muted, fontSize = 11.sp)
+        Text("3. Enter IP Address: ${targetIp ?: "this phone's Wi-Fi IP"}.", color = Muted, fontSize = 11.sp)
+        Text("4. Enter Port: $port.", color = Muted, fontSize = 11.sp)
+        Text("5. Drive (unpaused). The chip at the top will turn green: LIVE.", color = Muted, fontSize = 11.sp)
     }
 }
 

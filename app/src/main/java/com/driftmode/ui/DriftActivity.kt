@@ -44,6 +44,7 @@ import com.driftmode.telemetry.NetInfo
 import com.driftmode.telemetry.TelemetryReceiver
 import com.driftmode.util.Diag
 import java.text.SimpleDateFormat
+import java.util.concurrent.Executors
 import java.util.Date
 import java.util.Locale
 
@@ -71,8 +72,10 @@ class DriftActivity : ComponentActivity() {
     @Volatile private var inputChannel: InputChannel? = null
     private var peerManager: PeerManager? = null
 
+    private val telemetryExec = Executors.newSingleThreadExecutor { r -> Thread(r, "udp-ctrl").apply { isDaemon = true } }
     private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile private var netWatchRunning = false
+    private var netWatchThread: Thread? = null
 
     private var lastBackMs = 0L
     private var linkStatus by mutableStateOf("Connecting...")
@@ -112,7 +115,9 @@ class DriftActivity : ComponentActivity() {
         )
         // Forza "Data Out" listener: runs from the start so the chip / debug screen can be checked
         // before any steering is changed. The overlay restarts it when the port setting changes.
-        telemetryReceiver.configure(DriftSettings.tuning.assist.telemetryPort, DriftSettings.tuning.assist.telemetryBindIp)
+        val initPort = DriftSettings.tuning.assist.telemetryPort
+        val initIp = DriftSettings.tuning.assist.telemetryBindIp
+        telemetryExec.execute { telemetryReceiver.configure(initPort, initIp) }
         startNetWatch()
 
         val practiceMode = intent.getBooleanExtra(EXTRA_PRACTICE_MODE, false)
@@ -154,7 +159,7 @@ class DriftActivity : ComponentActivity() {
                     telemetryReceiver = telemetryReceiver,
                     assistTelemetry = assistTelemetry,
                     telemetryLogger = telemetryLogger,
-                    onTelemetryPortChanged = { port, ip -> telemetryReceiver.configure(port, ip) },
+                    onTelemetryPortChanged = { port, ip -> telemetryExec.execute { telemetryReceiver.configure(port, ip) } },
                     onRecordToggle = { on -> setRecording(on) },
                     onSelfTest = {
                         val ips = com.driftmode.telemetry.NetInfo.candidates().map { it.ip }
@@ -272,10 +277,33 @@ class DriftActivity : ComponentActivity() {
             lock?.acquire()
             multicastLock = lock
         }
+        if (netWatchRunning) return
+        netWatchRunning = true
+        val t = Thread({
+            var lastSig = NetInfo.signature()
+            while (netWatchRunning) {
+                try {
+                    Thread.sleep(2000L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!netWatchRunning) break
+                val sig = NetInfo.signature()
+                if (sig != lastSig) {
+                    lastSig = sig
+                    telemetryExec.execute { telemetryReceiver.restart() }
+                }
+            }
+        }, "net-watch")
+        t.isDaemon = true
+        netWatchThread = t
+        t.start()
     }
 
     private fun stopNetWatch() {
         netWatchRunning = false
+        netWatchThread?.interrupt()
+        netWatchThread = null
         runCatching {
             val lock = multicastLock
             if (lock != null && lock.isHeld) lock.release()
@@ -287,6 +315,7 @@ class DriftActivity : ComponentActivity() {
         stopNetWatch()
         inputLoop.stop()
         telemetryLogger.stop()
+        telemetryExec.shutdownNow()
         telemetryReceiver.stop()
         rumble.stop()
         peerManager?.releaseFactory()
@@ -301,6 +330,7 @@ class DriftActivity : ComponentActivity() {
         stopNetWatch()
         inputLoop.stop()
         telemetryLogger.stop()
+        telemetryExec.shutdownNow()
         telemetryReceiver.stop()
         rumble.stop()
         peerManager?.releaseFactory()

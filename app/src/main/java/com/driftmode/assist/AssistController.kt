@@ -5,29 +5,25 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
-import kotlin.math.pow
+import kotlin.math.min
 import kotlin.math.sign
 
 /**
- * Self-adapting, closed-loop Car Director for drifting.
+ * Context-aware, anti-fishtail Car Director for drifting.
  * Pure Kotlin, no Android imports, deterministic, zero allocation per tick.
  *
  * Frame: the car's local frame (X right, Z forward). Steering sign: positive = right.
- *   beta = atan2(vx, max(vz, eps))  (> 0: travelling right of where the nose points, i.e. left-hand drift)
+ *   beta = atan2(vx, max(vz, eps))  (> 0: travelling right of nose = left-hand drift; countersteer is +right)
  *
- * Car Director stick model (Angle Hold):
- *   - Stick deflects -> integrates latched [targetBeta] in the requested direction (mid-slide nudges
- *     widen, tighten, or walk back to 0°).
- *   - Stick centered -> [targetBeta] stays LATCHED hands-off; the controller works the wheels to hold it.
- *   - Opposite stick / rapid swing -> Cross-Boost rapidly sweeps [targetBeta] across 0° and eases hold
- *     so the car transitions cleanly to the other side.
- *
- * Full telemetry fusion & self-adaptation:
- *   - Fuses body slip (beta, betaDot), instant yaw rate (-angVelY), throttle (accel), handbrake,
- *     and front/rear tire slips (slipFL/FR/RL/RR).
- *   - Monitors how the car actually responds to recent steering outputs: boosts authority when
- *     sluggish (e.g. Normal steering) and increases yaw/slip damping while trimming gain when
- *     oscillating/fishtailing (e.g. Simulation steering).
+ * Context-aware stick & smooth countersteer model (Angle Hold):
+ *   - Stick inputs are smoothed ([stickSmooth]) to turn twitchy tap-tap-tap thumbstick countersteering
+ *     into a clean, continuous countersteer signal.
+ *   - Steering INTO the drift (stick opposite to beta): raw-deepens [targetBeta] proportionally.
+ *   - Stick centered: holds the latched [targetBeta] on the current drift side without straightening out.
+ *   - Countersteering (stick same sign as beta): trims [targetBeta] shallower (clamped on the current
+ *     side) and complements the closed-loop controller—never flipping across 0° on short taps.
+ *   - Sustained strong opposite hold (>0.72 for >0.16s) or near-zero beta: unlocks clean transition.
+ *   - Anti-fishtail recovery damping + zero-crossing yaw arrest prevents whipping into the opposite wall.
  */
 class AssistController {
     companion object {
@@ -38,11 +34,11 @@ class AssistController {
         const val RAMP_UP_S = 0.15f
         const val RAMP_DOWN_S = 0.20f
         const val STALE_FADE_S = 0.15f
-        const val BETA_LP_HZ = 12f
-        const val BETADOT_LP_HZ = 14f
-        const val YAW_LP_HZ = 18f
-        const val OUT_LP_HZ = 20f
-        const val SLEW_PER_SEC = 12f
+        const val BETA_LP_HZ = 14f
+        const val BETADOT_LP_HZ = 16f
+        const val YAW_LP_HZ = 24f
+        const val OUT_LP_HZ = 35f                 // high-bandwidth output to avoid phase-lag fishtailing
+        const val SLEW_PER_SEC = 20f
         const val OVERRIDE_A = 0.3f
         const val OVERRIDE_HOLD_S = 0.25f
         const val OVERRIDE_RECOVER_S = 0.30f
@@ -50,18 +46,19 @@ class AssistController {
         const val DEFLECT_REARM = 0.80f
         const val BETA_EPS_VZ = 0.1f
 
-        // Car Director latched target integration
-        const val TARGET_RATE_RAD_S = 1.65f       // ~95 deg/s at full stick
-        const val CROSS_BOOST_MULT = 2.6f         // rapid swing when pushing opposite to latched angle
-        const val TARGET_STICK_EXP = 1.35f        // fine control near center, fast at full lock
+        // Smooth countersteer & context-aware target
+        const val TRANSITION_STICK_THRESH = 0.72f
+        const val TRANSITION_HOLD_S = 0.16f
+        const val TRANSITION_BETA_RAD = 0.175f    // ~10 deg: near straight, allow immediate cross-over
+        const val CS_COMPLEMENT_GAIN = 0.42f      // how much smoothed countersteer complements closed-loop
 
         // Power / traction feedforward & adaptive bounds
-        const val POWER_FF_GAIN = 0.28f
+        const val POWER_FF_GAIN = 0.25f
         const val YAW_DAMP_BLEND = 0.35f
         const val ADAPT_GAIN_MIN = 0.55f
         const val ADAPT_GAIN_MAX = 1.75f
-        const val ADAPT_DAMP_MIN = 0.80f
-        const val ADAPT_DAMP_MAX = 2.15f
+        const val ADAPT_DAMP_MIN = 0.85f
+        const val ADAPT_DAMP_MAX = 2.25f
 
         private const val TWO_PI = (2.0 * PI).toFloat()
         private const val DEG_TO_RAD = (PI / 180.0).toFloat()
@@ -98,7 +95,7 @@ class AssistController {
     /** Live self-adapted authority multiplier (0.55..1.75). */
     var adaptGain: Float = 1f
         private set
-    /** Live self-adapted damping multiplier (0.80..2.15). */
+    /** Live self-adapted damping multiplier (0.85..2.25). */
     var adaptDamp: Float = 1f
         private set
     var oscScore: Float = 0f
@@ -130,6 +127,8 @@ class AssistController {
     private var uLp = 0f
     private var uInit = false
     private var lagging = false
+    private var stickSmooth = 0f
+    private var transHold = 0f
 
     // Adaptive loop monitor state
     private var prevErr = 0f
@@ -149,12 +148,14 @@ class AssistController {
         ovr = 1f; ovrHold = 0f; deflectArmed = true
         uLp = 0f; uInit = false
         lagging = true
+        stickSmooth = 0f; transHold = 0f
         prevErr = 0f; oscScore = 0f; lagScore = 0f
     }
 
     /** Immediately zeroes the latched target drift angle (e.g. when Snap button is pressed). */
     fun requestSnap() {
         targetBeta = 0f
+        transHold = 0f
     }
 
     /**
@@ -181,6 +182,10 @@ class AssistController {
         val stick = if (stickIn.isFinite()) stickIn.coerceIn(-1f, 1f) else 0f
         val s = (if (shaped.isFinite()) shaped else 0f).coerceIn(-lock, lock)
 
+        // Smooth twitchy tap-tap-tap stick inputs into a continuous steering intent
+        val smoothHz = 12f - 6f * tuning.smoothness.coerceIn(0f, 1f)
+        stickSmooth += alpha(dt, smoothHz) * (stick - stickSmooth)
+
         // ---- telemetry intake (sample and hold) ----
         var fresh = false
         if (t != null) {
@@ -202,13 +207,16 @@ class AssistController {
         // ---- engagement ----
         val enter = tuning.engageAngleDeg.coerceIn(3f, 12f) * DEG_TO_RAD
         val exit = enter * 0.5f
+        val betaMax = tuning.maxDriftAngleDeg.coerceIn(15f, 60f) * DEG_TO_RAD
         val absBeta = abs(beta)
         val valid = fresh && betaInit && heldRaceOn == 1 && heldSpeed > MIN_SPEED &&
             heldVz > 0f && absBeta < MAX_VALID_BETA
+        val wasLatched = latched
         if (!valid) {
             latched = false
             dwell = 0f
             targetBeta = 0f
+            transHold = 0f
         } else if (!latched) {
             if (absBeta > enter) {
                 dwell += dt
@@ -219,6 +227,13 @@ class AssistController {
         } else if (absBeta < exit) {
             latched = false
             dwell = 0f
+            transHold = 0f
+        }
+
+        // On fresh latch, capture current drift angle instead of starting from 0
+        if (!wasLatched && latched) {
+            targetBeta = beta.coerceIn(-betaMax, betaMax)
+            transHold = 0f
         }
 
         val aTarget = if (latched) 1f else 0f
@@ -253,33 +268,66 @@ class AssistController {
         val aEff = (a * ovr * strength).coerceIn(0f, 1f)
         assistWeight = aEff
 
-        // ---- Car Director: latched targetBeta integration & cross-boost transitions ----
-        val betaMax = tuning.maxDriftAngleDeg.coerceIn(15f, 60f) * DEG_TO_RAD
+        // ---- Context-aware raw targetBeta ----
+        var csComplement = 0f
+        var transitioning = false
         if (tuning.assistStyle == AssistStyle.ANGLE_HOLD && valid) {
-            val intent = -stick // stick left (-1) -> +targetBeta (left drift)
-            val absIntent = abs(intent)
-            if (absIntent > 0f) {
-                val shapedMag = absIntent.pow(TARGET_STICK_EXP)
-                val opposite = (intent > 0f && targetBeta < -exit) || (intent < 0f && targetBeta > exit)
-                val mult = if (opposite) CROSS_BOOST_MULT else 1f
-                targetBeta = (targetBeta + sign(intent) * shapedMag * TARGET_RATE_RAD_S * mult * dt)
-                    .coerceIn(-betaMax, betaMax)
+            if (latched) {
+                val driftSign = if (beta >= 0f) 1f else -1f
+                // Ensure target stays on the active drift side unless transitioning
+                if (targetBeta * driftSign < 0f && transHold <= TRANSITION_HOLD_S) {
+                    targetBeta = beta.coerceIn(-betaMax, betaMax)
+                }
+                val stickSigned = stickSmooth * driftSign // >0 = countersteering, <0 = steering into corner
+                if (stickSigned < -0.05f) {
+                    // Steering INTO the corner: raw-deepen target angle immediately
+                    transHold = 0f
+                    val rawMag = (enter + abs(stickSmooth) * (betaMax - enter)).coerceIn(enter, betaMax)
+                    val desired = driftSign * max(abs(targetBeta), rawMag)
+                    targetBeta += alpha(dt, 10f) * (desired - targetBeta)
+                } else if (stickSigned > 0.05f) {
+                    // Countersteering (tap-tap-tap or hold)
+                    if (abs(stick) >= TRANSITION_STICK_THRESH || absBeta < TRANSITION_BETA_RAD) {
+                        transHold += dt
+                    } else {
+                        transHold = (transHold - dt * 2f).coerceAtLeast(0f)
+                    }
+                    if (transHold > TRANSITION_HOLD_S) {
+                        // Sustained strong opposite hold -> deliberate switchback transition across 0°
+                        transitioning = true
+                        val desired = -driftSign * abs(stickSmooth) * betaMax
+                        targetBeta += alpha(dt, 6f) * (desired - targetBeta)
+                    } else {
+                        // Normal / tap-tap-tap countersteer: trim shallower on SAME side, never flip across 0°
+                        val trimMag = (absBeta * (1f - 0.55f * abs(stickSmooth))).coerceIn(enter, betaMax)
+                        val desired = driftSign * trimMag
+                        targetBeta += alpha(dt, 8f) * (desired - targetBeta)
+                        csComplement = 0f // stick trims targetBeta; app has final say on wheel angle
+                    }
+                } else {
+                    // Stick centered -> hold latched angle on current drift side
+                    transHold = (transHold - dt * 2f).coerceAtLeast(0f)
+                    targetBeta = driftSign * abs(targetBeta).coerceIn(enter, betaMax)
+                }
+            } else {
+                // Pre-latch: raw stick sets target directly
+                transHold = 0f
+                targetBeta = -stickSmooth * betaMax
             }
         } else {
+            transHold = 0f
             targetBeta = -s * betaMax
         }
 
         // ---- self-adapting closed-loop monitor (learns sluggish vs oscillating response) ----
         if (latched && aEff > 0.2f && tuning.assistStyle == AssistStyle.ANGLE_HOLD) {
             val err = beta - targetBeta
-            // Oscillation detection: error crossing zero with notable slip velocity
             val flipped = (err > 0.03f && prevErr < -0.03f) || (err < -0.03f && prevErr > 0.03f)
             if (flipped && abs(betaDot) > 0.35f) {
                 oscScore = (oscScore + 0.35f).coerceAtMost(1f)
             } else {
                 oscScore = (oscScore - dt * 0.45f).coerceAtLeast(0f)
             }
-            // Sluggish detection: large error persisting without fast correction
             if (abs(err) > 0.10f && abs(betaDot) < 0.25f && err * betaDot >= -0.01f) {
                 lagScore = (lagScore + dt * 0.7f).coerceAtMost(1f)
             } else {
@@ -292,8 +340,8 @@ class AssistController {
                 lagScore > 0.20f -> (1f + 0.75f * lagScore).coerceIn(1f, ADAPT_GAIN_MAX)
                 else -> 1f
             }
-            val targetDamp = (1f + 1.15f * oscScore).coerceIn(ADAPT_DAMP_MIN, ADAPT_DAMP_MAX)
-            val adaptAlpha = alpha(dt, 1.5f)
+            val targetDamp = (1f + 1.25f * oscScore).coerceIn(ADAPT_DAMP_MIN, ADAPT_DAMP_MAX)
+            val adaptAlpha = alpha(dt, 2.0f)
             adaptGain += adaptAlpha * (targetGain - adaptGain)
             adaptDamp += adaptAlpha * (targetDamp - adaptDamp)
         } else {
@@ -304,25 +352,34 @@ class AssistController {
             lagScore = (lagScore - dt).coerceAtLeast(0f)
         }
 
-        // ---- control law with full telemetry fusion ----
+        // ---- control law with full telemetry fusion & anti-fishtail ----
         val uRaw: Float = if (!betaInit) {
             s
         } else when (tuning.assistStyle) {
             AssistStyle.ANGLE_HOLD -> {
-                // Yaw rate in Forza is +clockwise (right), which opposes +betaDot
                 val fusedRate = betaDot - YAW_DAMP_BLEND * heldAngVelY
-                // Power-on rear slip feedforward: more throttle + rear slip pushes wider -> proactive counter-steer
                 val excessRear = (heldRearSlip - 0.5f).coerceIn(0f, 1.5f)
                 val powerFf = if (heldThrottle > 0.2f && absBeta > exit) {
                     sign(beta) * heldThrottle * excessRear * POWER_FF_GAIN
                 } else 0f
-                // Handbrake held -> ease angle hold so rear can swing freely
                 val hbScale = if (heldHandBrake > 0.15f) 0.35f else 1f
-                val baseCmd = (tuning.kff * beta +
+
+                // Anti-straightening boost: if car is snapping back toward 0° unexpectedly, damp harder
+                val straighteningFast = latched && !transitioning && (beta * fusedRate < -0.15f)
+                val dampMult = if (straighteningFast) adaptDamp * 1.65f else adaptDamp
+
+                var baseCmd = (tuning.kff * beta +
                     (tuning.kp * adaptGain) * (beta - targetBeta) +
-                    (tuning.kd * adaptDamp) * fusedRate +
-                    powerFf) * hbScale
-                // Front tire understeer guard: avoid piling on extra lock if front tires are already washing out
+                    (tuning.kd * dampMult) * fusedRate +
+                    powerFf) * hbScale + csComplement
+
+                // Zero-crossing yaw arrest: near 0° with high yaw/slip rate and no transition hold, settle straight
+                if (absBeta < 0.14f && !transitioning && abs(stickSmooth) < 0.25f && abs(fusedRate) > 0.45f) {
+                    val arrest = -sign(fusedRate) * min(0.40f, 0.30f * abs(fusedRate))
+                    baseCmd += arrest
+                }
+
+                // Front tire understeer guard
                 if (heldFrontSlip > 1.6f && abs(baseCmd) > abs(output)) {
                     output + (baseCmd - output) * 0.35f
                 } else {
@@ -344,8 +401,18 @@ class AssistController {
             uLp += alpha(dt, OUT_LP_HZ) * (uClamped - uLp)
         }
 
+        // ---- final-say authority: when latched & not overriding/transitioning, app governs wheel angle ----
+        val steerWeight = if (
+            tuning.assistStyle == AssistStyle.ANGLE_HOLD &&
+            latched && !transitioning && ovr > 0.8f && strength > 0.01f
+        ) {
+            (a * ovr * (strength + (1f - strength) * 0.65f * a)).coerceIn(0f, 1f)
+        } else {
+            aEff
+        }
+
         // ---- blend, then slew while assist is or was just active ----
-        val blended = if (aEff <= 0f) s else ((1f - aEff) * s + aEff * uLp).coerceIn(-lock, lock)
+        val blended = if (steerWeight <= 0f) s else ((1f - steerWeight) * s + steerWeight * uLp).coerceIn(-lock, lock)
         var y = blended
         if (aEff > 1e-4f || lagging) {
             val maxStep = SLEW_PER_SEC * dt

@@ -83,4 +83,22 @@ class AssistSimulationTest {
         assertTrue("expected positive beta before transition, got $before", before > 0.2f)
         assertTrue("expected negative beta after transition, got $after", after < -0.2f)
     }
+
+    @Test
+    fun tapTapCountersteer_smoothsAndDoesNotFlipAcrossZero() {
+        val stickAt = { t: Float ->
+            when {
+                t < 0.5f -> -0.6f
+                t in 3.0f..4.2f -> if (((t * 1000).toInt() / 80) % 2 == 0) 0.45f else 0f
+                else -> 0f
+            }
+        }
+        val plant = BicyclePlant(beta = 0.4f, yawRate = -0.3f)
+        val r = AssistSim.run(plant, defaults, stickAt, 8f, seed = 7L)
+        val (a, b) = win(r, 3.0f, 4.5f)
+        val meanBeta = AssistSim.mean(r.betaTrace, a, b)
+        val p2pOut = AssistSim.peakToPeak(r.outTrace, a, b)
+        assertTrue("short countersteer taps must not flip across 0, got meanBeta=$meanBeta", meanBeta > 0.15f)
+        assertTrue("output should stay smooth during tap-tap countersteer, p2p=$p2pOut", p2pOut < 0.45f)
+    }
 }

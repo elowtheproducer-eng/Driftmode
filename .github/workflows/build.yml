@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Remove stale lowercase duplicate
+        run: rm -f app/src/main/java/com/driftmode/assist/assistcontroller.kt
       - name: Configure host CMake with malloc trap
         run: |
           rm -rf build-host
@@ -37,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Remove stale lowercase duplicate
+        run: rm -f app/src/main/java/com/driftmode/assist/assistcontroller.kt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -62,6 +66,8 @@ jobs:
     needs: [native-host, jvm-tests]
     steps:
       - uses: actions/checkout@v4
+      - name: Remove stale lowercase duplicate
+        run: rm -f app/src/main/java/com/driftmode/assist/assistcontroller.kt
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

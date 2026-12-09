@@ -112,7 +112,7 @@ class DriftActivity : ComponentActivity() {
         )
         // Forza "Data Out" listener: runs from the start so the chip / debug screen can be checked
         // before any steering is changed. The overlay restarts it when the port setting changes.
-        telemetryReceiver.start(DriftSettings.tuning.assist.telemetryPort)
+        telemetryReceiver.configure(DriftSettings.tuning.assist.telemetryPort, DriftSettings.tuning.assist.telemetryBindIp)
         startNetWatch()
 
         val practiceMode = intent.getBooleanExtra(EXTRA_PRACTICE_MODE, false)
@@ -154,7 +154,7 @@ class DriftActivity : ComponentActivity() {
                     telemetryReceiver = telemetryReceiver,
                     assistTelemetry = assistTelemetry,
                     telemetryLogger = telemetryLogger,
-                    onTelemetryPortChanged = { port -> telemetryReceiver.start(port) },
+                    onTelemetryPortChanged = { port, ip -> telemetryReceiver.configure(port, ip) },
                     onRecordToggle = { on -> setRecording(on) },
                     onSelfTest = {
                         val ips = com.driftmode.telemetry.NetInfo.candidates().map { it.ip }
@@ -272,28 +272,6 @@ class DriftActivity : ComponentActivity() {
             lock?.acquire()
             multicastLock = lock
         }
-        if (netWatchRunning) return
-        netWatchRunning = true
-        val t = Thread {
-            var last = NetInfo.signature()
-            while (netWatchRunning) {
-                try {
-                    Thread.sleep(3000L)
-                } catch (_: InterruptedException) {
-                    break
-                }
-                if (!netWatchRunning) break
-                val now = NetInfo.signature()
-                if (now != last) {
-                    last = now
-                    Diag.log("phone addresses changed, restarting telemetry listener")
-                    telemetryReceiver.restart()
-                }
-            }
-        }
-        t.isDaemon = true
-        t.name = "net-watch"
-        t.start()
     }
 
     private fun stopNetWatch() {

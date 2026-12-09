@@ -6,14 +6,25 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
+import java.util.concurrent.CopyOnWriteArrayList
 
 enum class ReceiverState { STOPPED, STARTING, LISTENING, ERROR }
 
 /**
- * Listens for Forza "Data Out" UDP packets on its own daemon thread and publishes each valid packet
- * into a ring of preallocated [ForzaTelemetry] buffers with a single volatile swap (same idea as
- * DriftTelemetry). The input thread only ever reads [latest]; it never blocks on this class.
+ * Listens for Forza "Data Out" UDP packets and publishes each usable packet into a ring of
+ * preallocated [ForzaTelemetry] buffers with a single volatile swap (same idea as DriftTelemetry).
+ * The input thread only ever reads [latest]; it never blocks on this class.
+ *
+ * Besides the configured port it also listens on a handful of common alternative ports
+ * ([PROBE_PORTS]) so a wrong port typed into Forza still produces data; [lastExternalPort] says which
+ * port the last packet really arrived on. Set [listenOnExtraPorts] to false to turn that off.
+ *
+ * Every datagram is counted, whatever its size, and anything long enough to hold the velocity fields
+ * is accepted (see [ForzaPacket.parse]). Datagrams sent by this app's own self-test are counted in
+ * [receivedCount] but are never published and never counted in [externalCount], so they cannot be
+ * mistaken for the Xbox.
  *
  * Never throws on socket problems: they are reported through [state] and [errorMessage].
  */
@@ -21,10 +32,22 @@ class TelemetryReceiver {
     companion object {
         private const val BUFFER_COUNT = 4
         private const val RECV_BUF_BYTES = 1 shl 18
-        private const val PACKET_BUF_BYTES = 2048
+        private const val PACKET_BUF_BYTES = 4096
         private const val SOCKET_TIMEOUT_MS = 200
+        private const val PROBE_TIMEOUT_MS = 500
         private const val LIVE_WINDOW_NS = 1_000_000_000L
         private const val JOIN_MS = 800L
+        private const val PROBE_JOIN_MS = 100L
+        private const val SAMPLE_INTERVAL_NS = 500_000_000L
+        private const val HEX_BYTES = 24
+
+        /** Switch for the extra listening ports below. */
+        @JvmField @Volatile var listenOnExtraPorts: Boolean = true
+
+        /** Ports people commonly type into Forza / telemetry tools. The configured port is always listened on too. */
+        @JvmField val PROBE_PORTS: IntArray = intArrayOf(
+            20440, 9999, 8888, 8000, 7777, 6000, 5555, 5400, 4444, 1234, 12345, 10000, 20777, 4843, 9000, 30000, 50000
+        )
     }
 
     private val buffers = Array(BUFFER_COUNT) { ForzaTelemetry() }
@@ -41,6 +64,7 @@ class TelemetryReceiver {
         private set
     @Volatile var lastPacketNs: Long = 0L
         private set
+    /** Length of the last datagram that did not come from our own self-test. */
     @Volatile var lastLength: Int = 0
         private set
     @Volatile var acceptedCount: Long = 0L
@@ -49,17 +73,47 @@ class TelemetryReceiver {
         private set
     @Volatile var lastRejectReason: String = ""
         private set
-    /** Every datagram that reached the socket, valid or not. 0 here means nothing arrives at all. */
+    /** Every datagram that reached any of our sockets, including our own self-test. 0 means nothing arrives at all. */
     @Volatile var receivedCount: Long = 0L
+        private set
+    /** Datagrams that did NOT come from our own self-test, i.e. from the Xbox (or anything else on the network). */
+    @Volatile var externalCount: Long = 0L
         private set
     @Volatile var lastSender: String = ""
         private set
+    @Volatile var lastExternalSender: String = ""
+        private set
+    @Volatile var lastExternalLength: Int = 0
+        private set
+    /** Local port the last external datagram arrived on (the configured port, or one of [PROBE_PORTS]). */
+    @Volatile var lastExternalPort: Int = 0
+        private set
+    /** First bytes of the last external datagram in hex, refreshed twice a second. */
+    @Volatile var lastHeadHex: String = ""
+        private set
     @Volatile var boundTo: String = ""
+        private set
+    /** How many extra probe ports are bound (can be fewer than [PROBE_PORTS] when another app owns some). */
+    @Volatile var probePortsBound: Int = 0
         private set
     @Volatile var selfTestResult: String = ""
         private set
 
+    @Volatile private var selfPort: Int = 0
     private var worker: Worker? = null
+    private val probes = CopyOnWriteArrayList<Worker>()
+
+    // Shared publish state, only touched under rxLock (all sockets feed the same ring)
+    private val rxLock = Any()
+    private var nextIdx = 0
+    private var seq = 0L
+    private var windowStartNs = System.nanoTime()
+    private var windowCount = 0
+    private var lastSenderNs = 0L
+    private var lastSampleNs = 0L
+
+    /** The extra ports that are actually bound right now. */
+    fun boundProbePorts(): List<Int> = probes.filter { it.bound && it.alive }.map { it.workerPort }
 
     /** True when packets are arriving: listening and the last accepted packet is under 1 s old. */
     fun isLive(nowNs: Long): Boolean {
@@ -92,7 +146,7 @@ class TelemetryReceiver {
         }
         state = ReceiverState.STARTING
         errorMessage = ""
-        val w = Worker(newPort)
+        val w = Worker(newPort, primary = true, owner = null)
         worker = w
         val t = Thread(w, "forza-telemetry")
         t.isDaemon = true
@@ -103,7 +157,8 @@ class TelemetryReceiver {
     /**
      * Sends a synthetic packet to this app's own port (127.0.0.1 and each address in [localIps]) and
      * reports which ones arrive. Proves socket, bind and parser independently of the Xbox. Blocking
-     * (about 0.4 s per target): call from a background thread. Test packets are counted as received.
+     * (about 0.4 s per target): call from a background thread. Test packets are counted in
+     * [receivedCount] but never published and never counted as [externalCount].
      */
     fun selfTest(localIps: List<String>) {
         val p = port
@@ -116,10 +171,11 @@ class TelemetryReceiver {
         val sb = StringBuilder()
         try {
             DatagramSocket().use { s ->
+                selfPort = s.localPort
                 for (target in listOf("127.0.0.1") + localIps) {
                     val before = receivedCount
                     val ok = try {
-                        s.send(java.net.DatagramPacket(payload, payload.size, InetAddress.getByName(target), p))
+                        s.send(DatagramPacket(payload, payload.size, InetAddress.getByName(target), p))
                         val end = System.nanoTime() + 400_000_000L
                         while (receivedCount == before && System.nanoTime() < end) Thread.sleep(10)
                         receivedCount > before
@@ -131,6 +187,8 @@ class TelemetryReceiver {
             }
         } catch (e: Exception) {
             sb.append("error: ").append(e.message)
+        } finally {
+            selfPort = 0
         }
         selfTestResult = sb.toString().trim()
     }
@@ -142,32 +200,158 @@ class TelemetryReceiver {
     }
 
     private fun stopInternal() {
-        val w = worker ?: return
+        val w = worker
         worker = null
-        w.alive = false
-        runCatching { w.socket?.close() } // unblocks receive()
-        val t = w.thread
+        if (w != null) {
+            w.alive = false
+            runCatching { w.socket?.close() } // unblocks receive()
+        }
+        val ps = probes.toList()
+        probes.clear()
+        for (pw in ps) {
+            pw.alive = false
+            runCatching { pw.socket?.close() }
+        }
+        for (pw in ps) {
+            val t = pw.thread
+            if (t != null && t !== Thread.currentThread()) runCatching { t.join(PROBE_JOIN_MS) }
+        }
+        val t = w?.thread
         if (t != null && t !== Thread.currentThread()) {
             runCatching { t.join(JOIN_MS) }
         }
+        probePortsBound = 0
     }
 
     private fun resetStats() {
-        packetsPerSec = 0
-        lastPacketNs = 0L
-        lastLength = 0
-        acceptedCount = 0L
-        rejectedCount = 0L
-        lastRejectReason = ""
-        receivedCount = 0L
-        lastSender = ""
-        boundTo = ""
+        synchronized(rxLock) {
+            packetsPerSec = 0
+            lastPacketNs = 0L
+            lastLength = 0
+            acceptedCount = 0L
+            rejectedCount = 0L
+            lastRejectReason = ""
+            receivedCount = 0L
+            externalCount = 0L
+            lastSender = ""
+            lastExternalSender = ""
+            lastExternalLength = 0
+            lastExternalPort = 0
+            lastHeadHex = ""
+            boundTo = ""
+            probePortsBound = 0
+            windowStartNs = System.nanoTime()
+            windowCount = 0
+            lastSenderNs = 0L
+            lastSampleNs = 0L
+        }
     }
 
-    private inner class Worker(private val workerPort: Int) : Runnable {
+    /** Rolls the packets-per-second window; called on every loop pass of the main worker, also while idle. */
+    private fun rollWindow() {
+        synchronized(rxLock) {
+            val t = System.nanoTime()
+            val elapsed = t - windowStartNs
+            if (elapsed >= 1_000_000_000L) {
+                packetsPerSec = ((windowCount * 1_000_000_000L + elapsed / 2) / elapsed).toInt()
+                windowCount = 0
+                windowStartNs = t
+            }
+        }
+    }
+
+    private fun isOwnSelfTest(from: InetAddress?, fromPort: Int): Boolean {
+        val sp = selfPort
+        if (sp == 0 || fromPort != sp) return false
+        if (from == null || from.isLoopbackAddress) return true
+        return try {
+            NetworkInterface.getByInetAddress(from) != null
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** One datagram from any of our sockets. Everything lands here so the counters and the ring stay consistent. */
+    private fun handle(buf: ByteArray, len: Int, from: InetAddress?, fromPort: Int, localPort: Int) {
+        val own = isOwnSelfTest(from, fromPort)
+        synchronized(rxLock) {
+            val now = System.nanoTime()
+            // Counters are bumped last on purpose: a reader that sees receivedCount / externalCount go up
+            // (tests and the debug screen poll them without the lock) also sees the fields set before it.
+            if (now - lastSenderNs > SAMPLE_INTERVAL_NS) {
+                lastSenderNs = now
+                lastSender = "${from?.hostAddress}:$fromPort"
+            }
+            if (own) {
+                receivedCount++
+                return
+            }
+
+            lastLength = len
+            lastExternalLength = len
+            lastExternalPort = localPort
+            if (now - lastSampleNs > SAMPLE_INTERVAL_NS) {
+                lastSampleNs = now
+                lastExternalSender = "${from?.hostAddress}:$fromPort"
+                lastHeadHex = hexHead(buf, len)
+            }
+
+            val out = buffers[nextIdx]
+            val result = ForzaPacket.parse(buf, len, out)
+            if (ForzaPacket.isUsable(result)) {
+                seq++
+                out.rxNs = now
+                out.seq = seq
+                latest = out // single volatile swap
+                nextIdx = (nextIdx + 1) % BUFFER_COUNT
+                lastPacketNs = now
+                windowCount++
+                acceptedCount++
+            } else {
+                lastRejectReason = ForzaPacket.reasonText(result) + " (len $len)"
+                rejectedCount++
+            }
+            receivedCount++
+            externalCount++
+        }
+    }
+
+    private fun hexHead(buf: ByteArray, len: Int): String {
+        val n = if (len < HEX_BYTES) len else HEX_BYTES
+        val sb = StringBuilder(n * 3)
+        for (i in 0 until n) {
+            val v = buf[i].toInt() and 0xFF
+            sb.append("0123456789abcdef"[v shr 4]).append("0123456789abcdef"[v and 0x0F])
+            if (i < n - 1) sb.append(' ')
+        }
+        return sb.toString()
+    }
+
+    private fun startProbes(primary: Worker) {
+        if (!listenOnExtraPorts) return
+        for (p in PROBE_PORTS) {
+            if (!primary.alive) return
+            if (p == primary.workerPort || !AssistTuning.isPortAllowed(p)) continue
+            val pw = Worker(p, primary = false, owner = primary)
+            probes.add(pw)
+            val t = Thread(pw, "forza-probe-$p")
+            t.isDaemon = true
+            pw.thread = t
+            t.start()
+        }
+    }
+
+    private inner class Worker(
+        val workerPort: Int,
+        private val primary: Boolean,
+        private val owner: Worker?
+    ) : Runnable {
         @Volatile var alive = true
+        @Volatile var bound = false
         @Volatile var socket: DatagramSocket? = null
         @Volatile var thread: Thread? = null
+
+        private fun running(): Boolean = alive && (owner == null || owner.alive)
 
         override fun run() {
             val sock: DatagramSocket = try {
@@ -177,81 +361,53 @@ class TelemetryReceiver {
                 runCatching { s.receiveBufferSize = RECV_BUF_BYTES }
                 // explicit IPv4 wildcard: reachable on every interface incl. the hotspot (ap0 / swlan0)
                 s.bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), workerPort))
-                boundTo = "0.0.0.0:$workerPort"
-                s.soTimeout = SOCKET_TIMEOUT_MS
+                s.soTimeout = if (primary) SOCKET_TIMEOUT_MS else PROBE_TIMEOUT_MS
                 s
             } catch (e: Exception) {
-                if (alive && worker === this) {
+                if (primary && alive && worker === this) {
                     errorMessage = "Cannot listen on $workerPort: ${e.message ?: e.javaClass.simpleName}"
                     state = ReceiverState.ERROR
                 }
                 runCatching { socket?.close() }
                 return
             }
-            if (!alive) {
+            if (!running()) {
                 runCatching { sock.close() }
                 return
             }
-            state = ReceiverState.LISTENING
+            bound = true
+            if (primary) {
+                boundTo = "0.0.0.0:$workerPort"
+                state = ReceiverState.LISTENING
+                startProbes(this)
+            } else {
+                synchronized(rxLock) { probePortsBound++ }
+            }
 
             val buf = ByteArray(PACKET_BUF_BYTES)
             val pkt = DatagramPacket(buf, buf.size)
-            var nextIdx = 0
-            var seq = 0L
-            var windowStartNs = System.nanoTime()
-            var windowCount = 0
-            var lastSenderNs = 0L
 
-            while (alive) {
+            while (running()) {
                 try {
                     pkt.length = buf.size
                     sock.receive(pkt)
-                    val now = System.nanoTime()
-                    val len = pkt.length
-                    lastLength = len
-                    receivedCount++
-                    if (now - lastSenderNs > 500_000_000L) {
-                        lastSenderNs = now
-                        lastSender = "${pkt.address?.hostAddress}:${pkt.port}"
-                    }
-                    val out = buffers[nextIdx]
-                    val result = ForzaPacket.parse(buf, len, out)
-                    if (result == ForzaPacket.OK) {
-                        seq++
-                        out.rxNs = now
-                        out.seq = seq
-                        latest = out // single volatile swap
-                        nextIdx = (nextIdx + 1) % BUFFER_COUNT
-                        lastPacketNs = now
-                        acceptedCount++
-                        windowCount++
-                    } else {
-                        rejectedCount++
-                        lastRejectReason = ForzaPacket.reasonText(result) + " (len $len)"
-                    }
+                    handle(buf, pkt.length, pkt.address, pkt.port, workerPort)
                 } catch (e: SocketTimeoutException) {
                     // normal: lets us notice stop() and refresh packets/s while idle
                 } catch (e: IOException) {
-                    if (alive && worker === this) {
+                    if (primary && alive && worker === this) {
                         errorMessage = "Socket error: ${e.message ?: e.javaClass.simpleName}"
                         state = ReceiverState.ERROR
                     }
                     break
                 } catch (e: RuntimeException) {
-                    if (alive && worker === this) {
+                    if (primary && alive && worker === this) {
                         errorMessage = "Receiver error: ${e.javaClass.simpleName}"
                         state = ReceiverState.ERROR
                     }
                     break
                 }
-
-                val t = System.nanoTime()
-                val elapsed = t - windowStartNs
-                if (elapsed >= 1_000_000_000L) {
-                    packetsPerSec = ((windowCount * 1_000_000_000L + elapsed / 2) / elapsed).toInt()
-                    windowCount = 0
-                    windowStartNs = t
-                }
+                if (primary) rollWindow()
             }
             runCatching { sock.close() }
         }

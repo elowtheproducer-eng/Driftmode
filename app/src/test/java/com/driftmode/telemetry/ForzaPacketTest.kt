@@ -111,12 +111,68 @@ class ForzaPacketTest {
     }
 
     @Test
-    fun parse_rejectsTooShortOrAbsurdLengths() {
+    fun parse_onlyRejectsPacketsTooShortForVelocity_everythingElseIsAccepted() {
         val out = ForzaTelemetry()
-        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(100), 100, out))
-        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 322, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(30), 30, out))
         assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 0, out))
-        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(ByteArray(2000), 2000, out))
+        assertEquals(ForzaPacket.BAD_LENGTH, ForzaPacket.parse(PacketBuilder.typical(324), 51, out))
+        // short or odd sizes are accepted now, missing fields read as 0
+        assertEquals(ForzaPacket.PARTIAL, ForzaPacket.parse(ByteArray(100), 100, out))
+        assertEquals(ForzaPacket.PARTIAL, ForzaPacket.parse(PacketBuilder.typical(324), 320, out)) // steer byte (320) cut off
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(PacketBuilder.typical(324), 322, out))
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(ByteArray(2000), 2000, out))
+        assertTrue(ForzaPacket.isUsable(ForzaPacket.PARTIAL))
+        assertFalse(ForzaPacket.isUsable(ForzaPacket.BAD_LENGTH))
+    }
+
+    @Test
+    fun parse_sledOnlyPacket_readsVelocityAndFallsBackToComputedSpeed() {
+        val out = ForzaTelemetry()
+        val sled = PacketBuilder.typical(324).copyOf(232)
+        assertEquals(ForzaPacket.PARTIAL, ForzaPacket.parse(sled, 232, out))
+        assertEquals(1, out.raceOn)
+        assertEquals(3f, out.vx, 0f)
+        assertEquals(20f, out.vz, 0f)
+        assertEquals(0.75f, out.angVelY, 0f)
+        assertEquals(3456, out.carOrdinal)
+        assertEquals(20.223f, out.speed, 0.01f) // hypot(3, 20)
+        assertEquals(0, out.steer)
+        assertTrue(ForzaPacket.speedMatchesVelocity(out.speed, out.vx, out.vz))
+    }
+
+    @Test
+    fun parse_motorsportLayouts_311And331Bytes_useNoGap() {
+        for (len in intArrayOf(311, 331)) {
+            val bytes = PacketBuilder.build(len) { b ->
+                b.putInt(0, 1)
+                b.putFloat(32, 3f); b.putFloat(40, 20f)
+                b.putFloat(244, 20.223f)   // Speed, Motorsport offset
+                b.put(303, 200.toByte())    // Accel
+                b.put(304, 17.toByte())     // Brake
+                b.put(307, 4)               // Gear
+                b.put(308, (-100).toByte()) // Steer
+            }
+            val out = ForzaTelemetry()
+            assertEquals("len $len", ForzaPacket.OK, ForzaPacket.parse(bytes, len, out))
+            assertEquals(0, out.layoutGap)
+            assertEquals(20.223f, out.speed, 0f)
+            assertEquals(200, out.accel)
+            assertEquals(17, out.brake)
+            assertEquals(4, out.gear)
+            assertEquals(-100, out.steer)
+        }
+    }
+
+    @Test
+    fun parse_horizonLayoutIsDetectedEvenForOddLengths() {
+        for (len in intArrayOf(321, 323, 324, 340, 500)) {
+            val out = ForzaTelemetry()
+            val res = ForzaPacket.parse(PacketBuilder.typical(len), len, out)
+            assertTrue("len $len -> $res", ForzaPacket.isUsable(res))
+            assertEquals(12, out.layoutGap)
+            assertEquals(20.223f, out.speed, 0f)
+            assertEquals(-100, out.steer)
+        }
     }
 
     @Test
@@ -129,15 +185,20 @@ class ForzaPacketTest {
     }
 
     @Test
-    fun parse_rejectsNaNAndInfinity() {
+    fun parse_replacesNaNAndInfinityWithZeroInsteadOfRejecting() {
         val out = ForzaTelemetry()
-        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(vx = Float.NaN), 324, out))
-        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(vz = Float.POSITIVE_INFINITY), 324, out))
-        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(PacketBuilder.typical(speed = Float.NaN), 324, out))
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(PacketBuilder.typical(vx = Float.NaN), 324, out))
+        assertEquals(0f, out.vx, 0f)
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(PacketBuilder.typical(vz = Float.POSITIVE_INFINITY), 324, out))
+        assertEquals(0f, out.vz, 0f)
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(PacketBuilder.typical(speed = Float.NaN), 324, out))
+        assertEquals(0f, out.speed, 0f)
         val slipNaN = PacketBuilder.typical().also {
             ByteBuffer.wrap(it).order(ByteOrder.LITTLE_ENDIAN).putFloat(172, Float.NaN)
         }
-        assertEquals(ForzaPacket.NOT_FINITE, ForzaPacket.parse(slipNaN, 324, out))
+        assertEquals(ForzaPacket.OK, ForzaPacket.parse(slipNaN, 324, out))
+        assertEquals(0f, out.slipRL, 0f)
+        assertEquals(20f, out.vz, 0f)
     }
 
     @Test
@@ -171,7 +232,7 @@ class ForzaPacketTest {
             DatagramSocket().use { s ->
                 val addr = InetAddress.getByName("127.0.0.1")
                 val good = PacketBuilder.typical()
-                val bad = ByteArray(100) // too short: rejected
+                val bad = ByteArray(30) // too short for any telemetry: rejected
                 s.send(DatagramPacket(bad, bad.size, addr, port))
                 for (i in 0 until 30) {
                     s.send(DatagramPacket(good, good.size, addr, port))
@@ -231,6 +292,74 @@ class ForzaPacketTest {
     }
 
     @Test
+    fun receiver_acceptsAnySizeAndCountsExternalDatagrams() {
+        val rx = TelemetryReceiver()
+        val port = 20562
+        try {
+            rx.start(port)
+            waitFor { rx.state == ReceiverState.LISTENING }
+            DatagramSocket().use { s ->
+                val addr = InetAddress.getByName("127.0.0.1")
+                for (len in intArrayOf(1, 60, 232, 311, 324, 331, 700)) {
+                    val b = PacketBuilder.typical(324).copyOf(len)
+                    s.send(DatagramPacket(b, b.size, addr, port))
+                    Thread.sleep(5)
+                }
+            }
+            waitFor { rx.externalCount >= 7 }
+            assertEquals(7L, rx.externalCount)
+            assertEquals(7L, rx.receivedCount)
+            assertEquals(1L, rx.rejectedCount) // only the 1-byte one
+            assertEquals(6L, rx.acceptedCount)
+            assertEquals(700, rx.lastExternalLength)
+            assertEquals(port, rx.lastExternalPort)
+            assertTrue(rx.lastExternalSender.startsWith("127.0.0.1:"))
+            assertTrue(rx.lastHeadHex.isNotEmpty())
+        } finally {
+            rx.stop()
+        }
+    }
+
+    @Test
+    fun receiver_alsoListensOnProbePorts_andReportsWhichPortWasHit() {
+        val rx = TelemetryReceiver()
+        val port = 20563
+        try {
+            rx.start(port)
+            waitFor { rx.state == ReceiverState.LISTENING }
+            waitFor { rx.probePortsBound > 0 }
+            if (rx.probePortsBound == 0) return // every probe port busy on this machine: nothing to test
+            val target = rx.boundProbePorts().first()
+            DatagramSocket().use { s ->
+                val b = PacketBuilder.typical()
+                s.send(DatagramPacket(b, b.size, InetAddress.getByName("127.0.0.1"), target))
+            }
+            waitFor { rx.externalCount >= 1 }
+            assertEquals(1L, rx.externalCount)
+            assertEquals(target, rx.lastExternalPort)
+            assertEquals(20f, rx.latest.vz, 0f)
+            assertEquals(port, rx.port) // configured port unchanged
+        } finally {
+            rx.stop()
+        }
+    }
+
+    @Test
+    fun receiver_probePortsCanBeSwitchedOff() {
+        TelemetryReceiver.listenOnExtraPorts = false
+        val rx = TelemetryReceiver()
+        try {
+            rx.start(20564)
+            waitFor { rx.state == ReceiverState.LISTENING }
+            Thread.sleep(150)
+            assertEquals(0, rx.probePortsBound)
+        } finally {
+            TelemetryReceiver.listenOnExtraPorts = true
+            rx.stop()
+        }
+    }
+
+    @Test
     fun netInfo_returnsNullOrAnIpv4Address() {
         val ip = NetInfo.wifiIpv4()
         if (ip != null) {
@@ -261,6 +390,11 @@ class ReceiverSelfTestTest {
             assertTrue(rx.selfTestResult, rx.selfTestResult.contains("127.0.0.1: OK"))
             assertTrue(rx.receivedCount >= 1L)
             assertTrue(rx.lastSender.startsWith("127.0.0.1:"))
+            // our own test packets must never look like Xbox data
+            assertEquals(0L, rx.externalCount)
+            assertEquals(0L, rx.acceptedCount)
+            assertEquals(0L, rx.latest.seq)
+            assertFalse(rx.isLive(System.nanoTime()))
         } finally {
             rx.stop()
         }

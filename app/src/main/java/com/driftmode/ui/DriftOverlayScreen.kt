@@ -213,12 +213,14 @@ fun DriftOverlayScreen(
                         label = when {
                             panel.live -> "LIVE ${panel.pps} Hz"
                             panel.receiverState == ReceiverState.ERROR -> "UDP ERROR"
-                            panel.received > 0L && panel.pps == 0 -> "BAD PACKET ${panel.packetLength}B"
+                            panel.external > 0L && panel.accepted == 0L -> "UNUSABLE ${panel.lastExternalLength}B"
+                            panel.external > 0L -> "STALLED"
                             else -> "NO DATA"
                         },
                         color = when {
                             panel.live -> Color(0xFF35D099)
-                            panel.receiverState == ReceiverState.ERROR || (panel.received > 0L && panel.pps == 0) -> Color(0xFFFF6B6B)
+                            panel.receiverState == ReceiverState.ERROR || (panel.external > 0L && panel.accepted == 0L) -> Color(0xFFFF6B6B)
+                            panel.external > 0L -> Color(0xFFFFB020)
                             else -> Color(0xFF7D8A9C)
                         }
                     )

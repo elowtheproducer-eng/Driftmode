@@ -53,6 +53,14 @@ internal data class AssistPanelState(
     val packetLength: Int = 0,
     val rejected: Long = 0L,
     val received: Long = 0L,
+    /** Datagrams that did not come from our own self-test, i.e. really from the network / Xbox. */
+    val external: Long = 0L,
+    val accepted: Long = 0L,
+    val lastExternalSender: String = "",
+    val lastExternalLength: Int = 0,
+    val lastExternalPort: Int = 0,
+    val headHex: String = "",
+    val extraPortsBound: Int = 0,
     val lastSender: String = "",
     val boundTo: String = "",
     val selfTest: String = "",
@@ -103,6 +111,13 @@ internal fun readAssistPanelState(
         packetLength = receiver.lastLength,
         rejected = receiver.rejectedCount,
         received = receiver.receivedCount,
+        external = receiver.externalCount,
+        accepted = receiver.acceptedCount,
+        lastExternalSender = receiver.lastExternalSender,
+        lastExternalLength = receiver.lastExternalLength,
+        lastExternalPort = receiver.lastExternalPort,
+        headHex = receiver.lastHeadHex,
+        extraPortsBound = receiver.probePortsBound,
         lastSender = receiver.lastSender,
         boundTo = receiver.boundTo,
         selfTest = receiver.selfTestResult,
@@ -320,8 +335,9 @@ private fun SetupCard(nets: List<NetInfo.Candidate>, port: Int, onRefreshIp: () 
         if (best?.kind == NetInfo.Kind.HOTSPOT) {
             Text(
                 "Hotspot setup: the Xbox is connected to this phone's hotspot, so the phone's hotspot " +
-                    "address above is the right one. It stays the same every time, no router settings needed. " +
-                    "Keep the hotspot on while you play.",
+                    "address above is the right one. No router settings needed, but Android can pick a new " +
+                    "hotspot address whenever the hotspot is switched off and on: if it changed, type the new " +
+                    "address into the Xbox again. Keep the hotspot on while you play.",
                 color = Color(0xFF2CC8E8), fontSize = 11.sp
             )
         } else if (best != null) {
@@ -350,13 +366,27 @@ private fun DebugPanel(p: AssistPanelState, onSelfTest: () -> Unit) {
         Text("Debug", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Mono("receiver: ${p.receiverState.name}  bound ${p.boundTo.ifEmpty { "-" }}")
         if (p.error.isNotEmpty()) Mono(p.error, Bad)
+        if (p.extraPortsBound > 0) {
+            Mono("also listening on ${p.extraPortsBound} extra common ports (in case Forza uses another one)", Muted)
+        }
         Mono(
-            "datagrams reaching the socket: ${p.received}" +
-                if (p.received == 0L) "  <- nothing arrives" else "",
-            if (p.received == 0L) Bad else Good
+            "datagrams from the Xbox: ${p.external}" +
+                if (p.external == 0L) "  <- nothing has arrived from outside" else "",
+            if (p.external == 0L) Bad else Good
         )
-        if (p.lastSender.isNotEmpty()) Mono("last sender: ${p.lastSender}")
-        Mono("packet length: ${p.packetLength}   valid packets/s: ${p.pps}")
+        if (p.received > p.external) {
+            Mono("(plus ${p.received - p.external} from this app's own self-test, not counted above)", Muted)
+        }
+        if (p.external > 0L) {
+            Mono("last from: ${p.lastExternalSender.ifEmpty { "-" }}  len ${p.lastExternalLength}  on port ${p.lastExternalPort}")
+            if (p.headHex.isNotEmpty()) Mono("first bytes: ${p.headHex}", Muted)
+            if (p.lastExternalPort != 0 && p.lastExternalPort != p.port) {
+                Mono("Packets arrive on port ${p.lastExternalPort}, not ${p.port}: set Forza's Data Out port to ${p.port} (data is still being used meanwhile).", Good)
+            }
+        } else if (p.receiverState == ReceiverState.LISTENING) {
+            Mono("Check on the Xbox: Data Out ON, IP = this phone's hotspot address, port ${p.port}, and drive (not paused).", Muted)
+        }
+        Mono("accepted: ${p.accepted}   valid packets/s: ${p.pps}")
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = onSelfTest,

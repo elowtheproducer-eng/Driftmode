@@ -401,7 +401,7 @@ class TelemetryReceiver {
             }
             bound = true
             if (primary) {
-                boundTo = "0.0.0.0:$workerPort (IPv4)"
+                boundTo = "0.0.0.0:$workerPort"
                 state = ReceiverState.LISTENING
                 startProbes(this)
             } else {

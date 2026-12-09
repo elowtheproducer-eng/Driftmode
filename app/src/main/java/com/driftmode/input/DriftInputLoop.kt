@@ -42,6 +42,13 @@ class DriftInputLoop(
     private val assistController = AssistController()
     private val steerEstimator = SteerEstimator()
     private var assistWasOn = false
+    @Volatile private var snapPending = false
+
+    fun requestSnap() {
+        snapPending = true
+        driftEngine.requestSnap()
+        assistController.requestSnap()
+    }
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -91,7 +98,12 @@ class DriftInputLoop(
                 SteeringStick.RIGHT_X -> physicalPad.rx
             }
 
+            val snapThisTick = if (snapPending) {
+                snapPending = false
+                1
+            } else 0
             val assistOn = tuning.assist.mode == AssistMode.ASSIST
+            val latestTelemetry = telemetryReceiver?.latest
             val wheelForUi: Float
             val steerOut: Float
             var assistStick = 0f
@@ -106,17 +118,12 @@ class DriftInputLoop(
                 }
                 assistStick = AssistOutput.applyDeadzone(rawSteerX, tuning.stickDeadzone)
                 assistShaped = stickShaper.process(assistStick, dtSec, tuning.assist.smoothness)
-                val t = telemetryReceiver?.latest
                 wheelForUi = assistController.tick(
                     assistStick, assistShaped, stickShaper.flickThisTick,
-                    nowNs, dtSec, t, tuning.assist, tuning.maxLock
+                    nowNs, dtSec, latestTelemetry, tuning.assist, tuning.maxLock
                 )
                 steerOut = AssistOutput.trim(wheelForUi, tuning)
-                if (t != null) steerEstimator.update(steerOut, t.steer, dtSec)
-                telemetryLogger?.log(
-                    nowNs / 1_000_000L, rawSteerX, assistShaped, wheelForUi,
-                    assistController.assistWeight, assistController.beta, assistController.betaDot, t
-                )
+                if (latestTelemetry != null) steerEstimator.update(steerOut, latestTelemetry.steer, dtSec)
             } else {
                 if (assistWasOn) {
                     assistWasOn = false
@@ -179,14 +186,52 @@ class DriftInputLoop(
                 steerRatio = steerEstimator.ratio
             )
 
+            var sentToXbox = 0
             val ch = inputChannelProvider()
             if (ch != null) {
                 val hasEdge = ch.gate.pendingCount() > 0
                 if (sendLimiter.shouldSendNow(mergedState, nowNs, rateHz, hasEdge)) {
                     if (ch.submitAndPump(mergedState, nowNs)) {
                         sendLimiter.markSent(mergedState, nowNs)
+                        sentToXbox = 1
                     }
                 }
+            }
+
+            if (telemetryLogger != null && telemetryLogger.active) {
+                val pktAgeMs = if (latestTelemetry != null && latestTelemetry.rxNs != 0L) {
+                    ((nowNs - latestTelemetry.rxNs).coerceAtLeast(0L)) / 1_000_000f
+                } else -1f
+                telemetryLogger.log(
+                    timeMs = nowNs / 1_000_000L,
+                    rawStick = rawSteerX,
+                    shaped = assistShaped,
+                    assistOut = wheelForUi,
+                    a = if (assistOn) assistController.assistWeight else 0f,
+                    beta = assistController.beta,
+                    betaDot = assistController.betaDot,
+                    t = latestTelemetry,
+                    assistMode = if (assistOn) 1 else 0,
+                    buttonsMask = mergedState.buttons,
+                    padLx = physicalPad.lx,
+                    padLy = physicalPad.ly,
+                    padRx = physicalPad.rx,
+                    padRy = physicalPad.ry,
+                    padLt = physicalPad.lt,
+                    padRt = physicalPad.rt,
+                    snapEvent = snapThisTick,
+                    targetBeta = assistController.targetBeta,
+                    engagement = if (assistOn) assistController.engagement else 0f,
+                    latched = if (assistOn && assistController.latched) 1 else 0,
+                    fresh = if (assistOn && assistController.telemetryFresh) 1 else 0,
+                    pktAgeMs = pktAgeMs,
+                    adaptGain = assistController.adaptGain,
+                    adaptDamp = assistController.adaptDamp,
+                    oscScore = assistController.oscScore,
+                    lagScore = assistController.lagScore,
+                    xboxSteerOut = steerOut,
+                    sentToXbox = sentToXbox
+                )
             }
         }
     }

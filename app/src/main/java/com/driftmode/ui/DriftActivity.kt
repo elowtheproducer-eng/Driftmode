@@ -1,6 +1,9 @@
 package com.driftmode.ui
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
 import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.os.SystemClock
@@ -101,7 +104,7 @@ class DriftActivity : ComponentActivity() {
         telemetry = DriftTelemetry()
         physicalPad = PhysicalPad(
             snapKeyCodeProvider = { DriftSettings.tuning.snapButton.keyCode },
-            onSnapTriggered = { driftEngine.requestSnap() }
+            onSnapTriggered = { inputLoop.requestSnap() }
         )
         inputLoop = DriftInputLoop(
             physicalPad = physicalPad,
@@ -154,7 +157,7 @@ class DriftActivity : ComponentActivity() {
                     linkStatus = linkStatus,
                     rttMs = rttMs,
                     practiceMode = practiceMode,
-                    onSnapTouch = { driftEngine.requestSnap() },
+                    onSnapTouch = { inputLoop.requestSnap() },
                     onLeave = { leaveDriftMode() },
                     telemetryReceiver = telemetryReceiver,
                     assistTelemetry = assistTelemetry,
@@ -235,9 +238,25 @@ class DriftActivity : ComponentActivity() {
 
     private fun setRecording(on: Boolean) {
         if (on) {
-            val dir = getExternalFilesDir(null) ?: filesDir
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            Thread { telemetryLogger.start(dir, stamp) }.start()
+            val fileName = "driftmode_telemetry_$stamp.csv"
+            Thread {
+                val startedViaMediaStore = runCatching {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+                        put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/driftmode")
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: return@runCatching false
+                    val os = contentResolver.openOutputStream(uri, "w") ?: return@runCatching false
+                    telemetryLogger.startStream("Downloads/driftmode/$fileName", os) != null
+                }.getOrDefault(false)
+                if (!startedViaMediaStore) {
+                    val dir = getExternalFilesDir(null) ?: filesDir
+                    telemetryLogger.start(dir, stamp)
+                }
+            }.start()
         } else {
             Thread { telemetryLogger.stop() }.start()
         }

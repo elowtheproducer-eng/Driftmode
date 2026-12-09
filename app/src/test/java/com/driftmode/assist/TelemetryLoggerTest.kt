@@ -29,7 +29,10 @@ class TelemetryLoggerTest {
         val header = lines[0].split(',')
         for (col in listOf("time_ms", "raw_stick", "shaped_stick", "assist_out", "a", "beta_rad", "beta_dot_rad_s",
             "speed_ms", "vx", "vz", "angvel_y", "steer", "accel", "brake", "handbrake", "gear",
-            "slip_fl", "slip_fr", "slip_rl", "slip_rr", "car_ordinal")) {
+            "slip_fl", "slip_fr", "slip_rl", "slip_rr", "car_ordinal",
+            "assist_mode", "buttons_mask", "pad_lx", "pad_ly", "pad_rx", "pad_ry", "pad_lt", "pad_rt", "snap_event",
+            "target_beta_rad", "engagement", "latched", "fresh", "pkt_age_ms", "adapt_gain", "adapt_damp",
+            "osc_score", "lag_score", "xbox_steer_out", "sent_to_xbox")) {
             assertTrue("missing column $col", col in header)
         }
         val row = lines[1].split(',')

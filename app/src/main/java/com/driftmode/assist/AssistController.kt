@@ -5,21 +5,29 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.max
+import kotlin.math.pow
+import kotlin.math.sign
 
 /**
- * Telemetry drift assist. Pure Kotlin, no Android imports, deterministic, zero allocation per tick.
+ * Self-adapting, closed-loop Car Director for drifting.
+ * Pure Kotlin, no Android imports, deterministic, zero allocation per tick.
  *
  * Frame: the car's local frame (X right, Z forward). Steering sign: positive = right.
- *   beta = atan2(vx, max(vz, eps))  (> 0: travelling right of where the nose points)
+ *   beta = atan2(vx, max(vz, eps))  (> 0: travelling right of where the nose points, i.e. left-hand drift)
  *
- * Angle-hold law:   u = Kff*beta + Kp*(beta - beta*) + Kd*betaDot,   beta* = -stick * betaMax
- * Counter-steer:    u = stick + Kff*beta
- * Output:           (1 - aEff) * stick + aEff * lowpass(clamp(u)),  then a slew limit while assist is
- *                   (or was just) active. With no assist influence the output is exactly the stick.
+ * Car Director stick model (Angle Hold):
+ *   - Stick deflects -> integrates latched [targetBeta] in the requested direction (mid-slide nudges
+ *     widen, tighten, or walk back to 0°).
+ *   - Stick centered -> [targetBeta] stays LATCHED hands-off; the controller works the wheels to hold it.
+ *   - Opposite stick / rapid swing -> Cross-Boost rapidly sweeps [targetBeta] across 0° and eases hold
+ *     so the car transitions cleanly to the other side.
  *
- * Telemetry is sample-and-hold: beta and betaDot only update when a new packet arrives, using packet
- * timestamps for the spacing. Gains are conservative because the whole loop (input, game frame,
- * telemetry back) is roughly 30 to 50 ms.
+ * Full telemetry fusion & self-adaptation:
+ *   - Fuses body slip (beta, betaDot), instant yaw rate (-angVelY), throttle (accel), handbrake,
+ *     and front/rear tire slips (slipFL/FR/RL/RR).
+ *   - Monitors how the car actually responds to recent steering outputs: boosts authority when
+ *     sluggish (e.g. Normal steering) and increases yaw/slip damping while trimming gain when
+ *     oscillating/fishtailing (e.g. Simulation steering).
  */
 class AssistController {
     companion object {
@@ -30,9 +38,10 @@ class AssistController {
         const val RAMP_UP_S = 0.15f
         const val RAMP_DOWN_S = 0.20f
         const val STALE_FADE_S = 0.15f
-        const val BETA_LP_HZ = 10f
-        const val BETADOT_LP_HZ = 12f
-        const val OUT_LP_HZ = 15f
+        const val BETA_LP_HZ = 12f
+        const val BETADOT_LP_HZ = 14f
+        const val YAW_LP_HZ = 18f
+        const val OUT_LP_HZ = 20f
         const val SLEW_PER_SEC = 12f
         const val OVERRIDE_A = 0.3f
         const val OVERRIDE_HOLD_S = 0.25f
@@ -40,6 +49,19 @@ class AssistController {
         const val DEFLECT_TRIGGER = 0.85f
         const val DEFLECT_REARM = 0.80f
         const val BETA_EPS_VZ = 0.1f
+
+        // Car Director latched target integration
+        const val TARGET_RATE_RAD_S = 1.65f       // ~95 deg/s at full stick
+        const val CROSS_BOOST_MULT = 2.6f         // rapid swing when pushing opposite to latched angle
+        const val TARGET_STICK_EXP = 1.35f        // fine control near center, fast at full lock
+
+        // Power / traction feedforward & adaptive bounds
+        const val POWER_FF_GAIN = 0.28f
+        const val YAW_DAMP_BLEND = 0.35f
+        const val ADAPT_GAIN_MIN = 0.55f
+        const val ADAPT_GAIN_MAX = 1.75f
+        const val ADAPT_DAMP_MIN = 0.80f
+        const val ADAPT_DAMP_MAX = 2.15f
 
         private const val TWO_PI = (2.0 * PI).toFloat()
         private const val DEG_TO_RAD = (PI / 180.0).toFloat()
@@ -73,6 +95,16 @@ class AssistController {
     /** Seconds between the last two packets as used for the derivative (debug). */
     var packetDtSec: Float = 0f
         private set
+    /** Live self-adapted authority multiplier (0.55..1.75). */
+    var adaptGain: Float = 1f
+        private set
+    /** Live self-adapted damping multiplier (0.80..2.15). */
+    var adaptDamp: Float = 1f
+        private set
+    var oscScore: Float = 0f
+        private set
+    var lagScore: Float = 0f
+        private set
 
     // ---- internal state ----
     private var lastSeq = -1L
@@ -82,6 +114,13 @@ class AssistController {
     private var heldRaceOn = 0
     private var heldSpeed = 0f
     private var heldVz = 0f
+    private var heldAngVelY = 0f
+    private var heldThrottle = 0f
+    private var heldBrake = 0f
+    private var heldHandBrake = 0f
+    private var heldRearSlip = 0f
+    private var heldFrontSlip = 0f
+
     private var betaInit = false
     private var dwell = 0f
     private var a = 0f
@@ -92,22 +131,34 @@ class AssistController {
     private var uInit = false
     private var lagging = false
 
+    // Adaptive loop monitor state
+    private var prevErr = 0f
+
     /** [startOutput]: where the previous steering was, so the first ticks ease to the stick. */
     fun reset(startOutput: Float = 0f) {
         output = if (startOutput.isFinite()) startOutput.coerceIn(-1f, 1f) else 0f
         beta = 0f; betaDot = 0f; targetBeta = 0f
         assistWeight = 0f; engagement = 0f
         latched = false; telemetryFresh = false; packetDtSec = 0f
+        adaptGain = 1f; adaptDamp = 1f
         lastSeq = -1L; havePkt = false; prevTsMs = 0; prevRxNs = 0L
         heldRaceOn = 0; heldSpeed = 0f; heldVz = 0f
+        heldAngVelY = 0f; heldThrottle = 0f; heldBrake = 0f; heldHandBrake = 0f
+        heldRearSlip = 0f; heldFrontSlip = 0f
         betaInit = false; dwell = 0f; a = 0f
         ovr = 1f; ovrHold = 0f; deflectArmed = true
         uLp = 0f; uInit = false
         lagging = true
+        prevErr = 0f; oscScore = 0f; lagScore = 0f
+    }
+
+    /** Immediately zeroes the latched target drift angle (e.g. when Snap button is pressed). */
+    fun requestSnap() {
+        targetBeta = 0f
     }
 
     /**
-     * @param stickIn stick after deadzone, before shaping (-1..1), used for the user override
+     * @param stickIn stick after deadzone, before shaping (-1..1), used for intent & override
      * @param shaped output of [StickShaper], -1..1
      * @param flick true on the tick [StickShaper] detected a deliberate flick
      * @param nowNs System.nanoTime() style clock, same clock as [ForzaTelemetry.rxNs]
@@ -141,7 +192,7 @@ class AssistController {
                     val seq = t.seq
                     if (seq != lastSeq) {
                         lastSeq = seq
-                        onNewPacket(t.vx, t.vz, t.speed, t.raceOn, t.timestampMs, rx)
+                        onNewPacket(t, rx)
                     }
                 }
             }
@@ -157,6 +208,7 @@ class AssistController {
         if (!valid) {
             latched = false
             dwell = 0f
+            targetBeta = 0f
         } else if (!latched) {
             if (absBeta > enter) {
                 dwell += dt
@@ -178,7 +230,7 @@ class AssistController {
         }
         engagement = a
 
-        // ---- user override: a flick, or crossing 85% deflection, pulls the assist back at once ----
+        // ---- user override: a flick, or crossing 85% deflection, pulls the assist back for transitions ----
         var trigger = flick
         if (abs(stick) > DEFLECT_TRIGGER) {
             if (deflectArmed) {
@@ -201,18 +253,86 @@ class AssistController {
         val aEff = (a * ovr * strength).coerceIn(0f, 1f)
         assistWeight = aEff
 
-        // ---- control law ----
+        // ---- Car Director: latched targetBeta integration & cross-boost transitions ----
         val betaMax = tuning.maxDriftAngleDeg.coerceIn(15f, 60f) * DEG_TO_RAD
-        val tgt = -s * betaMax
-        targetBeta = tgt
+        if (tuning.assistStyle == AssistStyle.ANGLE_HOLD && valid) {
+            val intent = -stick // stick left (-1) -> +targetBeta (left drift)
+            val absIntent = abs(intent)
+            if (absIntent > 0f) {
+                val shapedMag = absIntent.pow(TARGET_STICK_EXP)
+                val opposite = (intent > 0f && targetBeta < -exit) || (intent < 0f && targetBeta > exit)
+                val mult = if (opposite) CROSS_BOOST_MULT else 1f
+                targetBeta = (targetBeta + sign(intent) * shapedMag * TARGET_RATE_RAD_S * mult * dt)
+                    .coerceIn(-betaMax, betaMax)
+            }
+        } else {
+            targetBeta = -s * betaMax
+        }
+
+        // ---- self-adapting closed-loop monitor (learns sluggish vs oscillating response) ----
+        if (latched && aEff > 0.2f && tuning.assistStyle == AssistStyle.ANGLE_HOLD) {
+            val err = beta - targetBeta
+            // Oscillation detection: error crossing zero with notable slip velocity
+            val flipped = (err > 0.03f && prevErr < -0.03f) || (err < -0.03f && prevErr > 0.03f)
+            if (flipped && abs(betaDot) > 0.35f) {
+                oscScore = (oscScore + 0.35f).coerceAtMost(1f)
+            } else {
+                oscScore = (oscScore - dt * 0.45f).coerceAtLeast(0f)
+            }
+            // Sluggish detection: large error persisting without fast correction
+            if (abs(err) > 0.10f && abs(betaDot) < 0.25f && err * betaDot >= -0.01f) {
+                lagScore = (lagScore + dt * 0.7f).coerceAtMost(1f)
+            } else {
+                lagScore = (lagScore - dt * 0.5f).coerceAtLeast(0f)
+            }
+            prevErr = err
+
+            val targetGain = when {
+                oscScore > 0.25f -> (1f - 0.45f * oscScore).coerceIn(ADAPT_GAIN_MIN, 1f)
+                lagScore > 0.20f -> (1f + 0.75f * lagScore).coerceIn(1f, ADAPT_GAIN_MAX)
+                else -> 1f
+            }
+            val targetDamp = (1f + 1.15f * oscScore).coerceIn(ADAPT_DAMP_MIN, ADAPT_DAMP_MAX)
+            val adaptAlpha = alpha(dt, 1.5f)
+            adaptGain += adaptAlpha * (targetGain - adaptGain)
+            adaptDamp += adaptAlpha * (targetDamp - adaptDamp)
+        } else {
+            val relaxAlpha = alpha(dt, 0.5f)
+            adaptGain += relaxAlpha * (1f - adaptGain)
+            adaptDamp += relaxAlpha * (1f - adaptDamp)
+            oscScore = (oscScore - dt).coerceAtLeast(0f)
+            lagScore = (lagScore - dt).coerceAtLeast(0f)
+        }
+
+        // ---- control law with full telemetry fusion ----
         val uRaw: Float = if (!betaInit) {
             s
         } else when (tuning.assistStyle) {
-            AssistStyle.ANGLE_HOLD ->
-                tuning.kff * beta + tuning.kp * (beta - tgt) + tuning.kd * betaDot
+            AssistStyle.ANGLE_HOLD -> {
+                // Yaw rate in Forza is +clockwise (right), which opposes +betaDot
+                val fusedRate = betaDot - YAW_DAMP_BLEND * heldAngVelY
+                // Power-on rear slip feedforward: more throttle + rear slip pushes wider -> proactive counter-steer
+                val excessRear = (heldRearSlip - 0.5f).coerceIn(0f, 1.5f)
+                val powerFf = if (heldThrottle > 0.2f && absBeta > exit) {
+                    sign(beta) * heldThrottle * excessRear * POWER_FF_GAIN
+                } else 0f
+                // Handbrake held -> ease angle hold so rear can swing freely
+                val hbScale = if (heldHandBrake > 0.15f) 0.35f else 1f
+                val baseCmd = (tuning.kff * beta +
+                    (tuning.kp * adaptGain) * (beta - targetBeta) +
+                    (tuning.kd * adaptDamp) * fusedRate +
+                    powerFf) * hbScale
+                // Front tire understeer guard: avoid piling on extra lock if front tires are already washing out
+                if (heldFrontSlip > 1.6f && abs(baseCmd) > abs(output)) {
+                    output + (baseCmd - output) * 0.35f
+                } else {
+                    baseCmd
+                }
+            }
             AssistStyle.COUNTERSTEER_ONLY ->
-                s + tuning.kff * beta
+                s + (tuning.kff * adaptGain) * beta
         }
+
         val uClamped = (if (uRaw.isFinite()) uRaw else s).coerceIn(-lock, lock)
         if (!betaInit) {
             uInit = false
@@ -236,16 +356,26 @@ class AssistController {
         return y
     }
 
-    private fun onNewPacket(vx: Float, vz: Float, speed: Float, raceOn: Int, tsMs: Int, rxNs: Long) {
-        heldRaceOn = raceOn
-        heldSpeed = speed
-        heldVz = vz
+    private fun onNewPacket(t: ForzaTelemetry, rxNs: Long) {
+        heldRaceOn = t.raceOn
+        heldSpeed = t.speed
+        heldVz = t.vz
+        val th = (t.accel / 255f).coerceIn(0f, 1f)
+        val br = (t.brake / 255f).coerceIn(0f, 1f)
+        val hb = (t.handBrake / 255f).coerceIn(0f, 1f)
+        val rSlip = 0.5f * (abs(t.slipRL) + abs(t.slipRR))
+        val fSlip = 0.5f * (abs(t.slipFL) + abs(t.slipFR))
+        val yaw = if (t.angVelY.isFinite()) t.angVelY else 0f
 
-        // Spacing between packets: the game's own millisecond timestamp when it looks sane,
-        // otherwise receive times (which jitter more on Wi-Fi).
+        heldThrottle = th
+        heldBrake = br
+        heldHandBrake = hb
+        heldRearSlip = if (rSlip.isFinite()) rSlip else 0f
+        heldFrontSlip = if (fSlip.isFinite()) fSlip else 0f
+
         var dtPkt = 0.01f
         if (havePkt) {
-            val tsDelta = tsMs - prevTsMs // Int wrap-around is fine
+            val tsDelta = t.timestampMs - prevTsMs
             dtPkt = if (tsDelta in 2..100) {
                 tsDelta / 1000f
             } else {
@@ -253,14 +383,15 @@ class AssistController {
             }
         }
         havePkt = true
-        prevTsMs = tsMs
+        prevTsMs = t.timestampMs
         prevRxNs = rxNs
         packetDtSec = dtPkt
 
-        val betaRaw = atan2(vx, max(vz, BETA_EPS_VZ))
-        val drivingSample = raceOn == 1 && speed > MIN_SPEED && vz > 0f && betaRaw.isFinite()
+        heldAngVelY += alpha(dtPkt, YAW_LP_HZ) * (yaw - heldAngVelY)
+
+        val betaRaw = atan2(t.vx, max(t.vz, BETA_EPS_VZ))
+        val drivingSample = t.raceOn == 1 && t.speed > MIN_SPEED && t.vz > 0f && betaRaw.isFinite()
         if (!drivingSample) {
-            // Slip angle is meaningless here (stopped, reversing, menu). Start clean on re-entry.
             betaInit = false
             beta = if (betaRaw.isFinite()) betaRaw else 0f
             betaDot = 0f

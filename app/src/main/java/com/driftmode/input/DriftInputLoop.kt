@@ -4,6 +4,8 @@ import android.os.Process
 import com.driftmode.assist.AssistController
 import com.driftmode.assist.AssistMode
 import com.driftmode.assist.AssistOutput
+import com.driftmode.assist.AssistStyle
+import com.driftmode.assist.GameSteerModel
 import com.driftmode.assist.AssistTelemetry
 import com.driftmode.assist.SteerEstimator
 import com.driftmode.assist.StickShaper
@@ -41,7 +43,13 @@ class DriftInputLoop(
     private val stickShaper = StickShaper()
     private val assistController = AssistController()
     private val steerEstimator = SteerEstimator()
+    /** Counter-steer only: learns the game's real steering response and closes the loop on it. */
+    val gameSteerModel = GameSteerModel()
     private var assistWasOn = false
+    // Settings-change tracking for the log: DriftTuning is an immutable data class swapped by reference
+    // on every edit, so a reference compare is a free, allocation-free change detector.
+    private var lastLoggedTuning: Any? = null
+    private var settingsSeq = 0
     @Volatile private var snapPending = false
 
     fun requestSnap() {
@@ -115,6 +123,7 @@ class DriftInputLoop(
                     stickShaper.reset(0f)
                     assistController.reset(driftEngine.wheelValue) // ease from where the wheel was
                     steerEstimator.reset()
+                    gameSteerModel.clearTrim() // keep the learned curve across mode toggles
                 }
                 assistStick = AssistOutput.applyDeadzone(rawSteerX, tuning.stickDeadzone)
                 assistShaped = stickShaper.process(assistStick, dtSec, tuning.assist.smoothness)
@@ -122,7 +131,23 @@ class DriftInputLoop(
                     assistStick, assistShaped, stickShaper.flickThisTick,
                     nowNs, dtSec, latestTelemetry, tuning.assist, tuning.maxLock
                 )
-                steerOut = AssistOutput.trim(wheelForUi, tuning)
+                val fallbackOut = AssistOutput.trim(wheelForUi, tuning)
+                val at = tuning.assist
+                if (at.assistStyle == AssistStyle.COUNTERSTEER_ONLY && at.csGameFeedback) {
+                    // wheelForUi is the in-game steering we want; send what actually lands there.
+                    // invertOutput games steer opposite to the Xbox value, so model in "game sign".
+                    val inv = tuning.invertOutput
+                    val fbSigned = if (inv) -fallbackOut else fallbackOut
+                    val sendEff = gameSteerModel.toSend(wheelForUi, fbSigned, at.csFeedbackStrength)
+                    steerOut = if (inv) -sendEff else sendEff
+                    gameSteerModel.observe(
+                        nowNs, dtSec, sendEff, wheelForUi,
+                        latestTelemetry?.steer ?: 0, latestTelemetry?.rxNs ?: 0L, latestTelemetry?.seq ?: -1L,
+                        assistController.telemetryFresh, at.csGameDelayMs, at.csFeedbackStrength
+                    )
+                } else {
+                    steerOut = fallbackOut
+                }
                 if (latestTelemetry != null) steerEstimator.update(steerOut, latestTelemetry.steer, dtSec)
             } else {
                 if (assistWasOn) {
@@ -199,6 +224,15 @@ class DriftInputLoop(
             }
 
             if (telemetryLogger != null && telemetryLogger.active) {
+                var settingsChanged = 0
+                if (tuning !== lastLoggedTuning) {
+                    // Count only real changes (equals), not a re-save of identical values.
+                    if (lastLoggedTuning == null || tuning != lastLoggedTuning) {
+                        settingsSeq++
+                        settingsChanged = 1
+                    }
+                    lastLoggedTuning = tuning
+                }
                 val pktAgeMs = if (latestTelemetry != null && latestTelemetry.rxNs != 0L) {
                     ((nowNs - latestTelemetry.rxNs).coerceAtLeast(0L)) / 1_000_000f
                 } else -1f
@@ -230,7 +264,14 @@ class DriftInputLoop(
                     oscScore = assistController.oscScore,
                     lagScore = assistController.lagScore,
                     xboxSteerOut = steerOut,
-                    sentToXbox = sentToXbox
+                    sentToXbox = sentToXbox,
+                    tuning = tuning,
+                    settingsSeq = settingsSeq,
+                    settingsChanged = settingsChanged,
+                    steerModel = gameSteerModel,
+                    idle = assistController.csIdle,
+                    intent = assistController.csIntent,
+                    deadzonedStick = assistStick
                 )
             }
         }

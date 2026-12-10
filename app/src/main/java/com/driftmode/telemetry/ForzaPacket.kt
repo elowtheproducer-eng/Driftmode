@@ -20,6 +20,9 @@ object ForzaOffsets {
 
     const val IS_RACE_ON = 0            // S32
     const val TIMESTAMP_MS = 4          // U32
+    const val ACCELERATION_X = 20       // F32, local space m/s^2, X right (lateral g * 9.81)
+    const val ACCELERATION_Y = 24       // F32, up
+    const val ACCELERATION_Z = 28       // F32, forward (longitudinal)
     const val VELOCITY_X = 32           // F32, local space, X right
     const val VELOCITY_Y = 36           // F32
     const val VELOCITY_Z = 40           // F32, local space, Z forward
@@ -62,6 +65,10 @@ object ForzaOffsets {
 class ForzaTelemetry {
     @JvmField var raceOn: Int = 0
     @JvmField var timestampMs: Int = 0
+    /** Car-local acceleration, m/s^2 (Forza sled only; 0 for other games). Divide by 9.81 for g. */
+    @JvmField var accX: Float = 0f
+    @JvmField var accY: Float = 0f
+    @JvmField var accZ: Float = 0f
     @JvmField var vx: Float = 0f
     @JvmField var vy: Float = 0f
     @JvmField var vz: Float = 0f
@@ -86,6 +93,7 @@ class ForzaTelemetry {
 
     fun clear() {
         raceOn = 0; timestampMs = 0
+        accX = 0f; accY = 0f; accZ = 0f
         vx = 0f; vy = 0f; vz = 0f; angVelY = 0f; speed = 0f
         slipFL = 0f; slipFR = 0f; slipRL = 0f; slipRR = 0f
         carOrdinal = 0; accel = 0; brake = 0; clutch = 0; handBrake = 0; gear = 0; steer = 0
@@ -137,6 +145,7 @@ object ForzaPacket {
     fun parse(buf: ByteArray, length: Int, out: ForzaTelemetry): Int {
         val len = if (length > buf.size) buf.size else length
         if (len < ForzaOffsets.MIN_CORE_BYTES) return BAD_LENGTH
+        out.accX = 0f; out.accY = 0f; out.accZ = 0f // only the Forza layout fills these
 
         // 1. Codemasters / EA F1 (2019..2030): first two bytes are m_packetFormat (uint16 LE)
         val maybeF1Format = u16(buf, 0, len)
@@ -153,6 +162,9 @@ object ForzaPacket {
         out.packetLength = len
         out.raceOn = s32(buf, ForzaOffsets.IS_RACE_ON, len)
         out.timestampMs = s32(buf, ForzaOffsets.TIMESTAMP_MS, len)
+        out.accX = f32(buf, ForzaOffsets.ACCELERATION_X, len)
+        out.accY = f32(buf, ForzaOffsets.ACCELERATION_Y, len)
+        out.accZ = f32(buf, ForzaOffsets.ACCELERATION_Z, len)
         out.vx = f32(buf, ForzaOffsets.VELOCITY_X, len)
         out.vy = f32(buf, ForzaOffsets.VELOCITY_Y, len)
         out.vz = f32(buf, ForzaOffsets.VELOCITY_Z, len)

@@ -28,7 +28,31 @@ data class AssistTuning(
     val kff: Float = DEFAULT_KFF,                        // per rad (advanced)
     val kp: Float = DEFAULT_KP,                          // per rad (advanced)
     val kd: Float = DEFAULT_KD,                          // seconds (advanced)
-    val engageAngleDeg: Float = DEFAULT_ENGAGE_DEG       // 3..12
+    val engageAngleDeg: Float = DEFAULT_ENGAGE_DEG,      // 3..12
+    // ---- Counter-steer only: in-game steering feedback ----
+    val csGameFeedback: Boolean = true,                  // learn the game's steering curve and send what lands
+    val csFeedbackStrength: Float = DEFAULT_CS_FEEDBACK, // 0..1 closed-loop trim on the game's steer position
+    val csGameDelayMs: Int = DEFAULT_CS_DELAY_MS,        // 0..80 ms: send -> game steer report delay
+    // ---- Counter-steer only: stick-centre idle decay ----
+    val csDecayEnabled: Boolean = true,
+    val csCentreThreshold: Float = 0.12f,  // 0.02..0.40 stick counts as "let go" below this
+    val csDecayDelayMs: Int = 250,         // 0..1500 hold where the wheel was before self-centring
+    val csDecayRate: Float = 1.5f,         // 0.1..6 /s wheel self-centring speed
+    val csDecayCurve: Float = 0.5f,        // 0 = constant speed, 1 = fast then soft into centre
+    val csAssistFloor: Float = 0.35f,      // 0..1 share of the assist's counter-steer kept hands-off
+    val csAssistDecayRate: Float = 0.8f,   // 0.1..4 /s how fast the assist share fades to the floor
+    val csRegrabMs: Int = 80,              // 0..300 fade of the held wheel after you take the stick again
+    // ---- Counter-steer only: smart taps + over-input guard ----
+    val csTapSmart: Boolean = true,
+    val csTapGapMs: Int = 180,             // 0..400 centre time between taps that still counts as one held input
+    val csTapLevel: Float = 0.75f,         // 0 = average of tapping (duty), 1 = tap peak
+    val csAttackRate: Float = 18f,         // 2..60 /s how fast the wheel follows a push
+    val csReleaseRate: Float = 6f,         // 1..20 /s how fast it follows a partial lift
+    val csOverGuard: Float = 0.7f,         // 0..1 over-input guard strength (0 = off)
+    val csNeedGain: Float = 1.4f,          // 0.5..3 counter-steer needed per rad of slip angle
+    val csLookaheadMs: Int = 200,          // 0..500 how far ahead the guard predicts the slide
+    val csTransitionMs: Int = 180,         // 50..500 full-stick hold that releases the guard (switchbacks)
+    val csFullStickOverride: Boolean = false // old behaviour: full stick / flick pulls the assist back
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("mode", mode.name)
@@ -42,6 +66,27 @@ data class AssistTuning(
         put("kp", kp.toDouble())
         put("kd", kd.toDouble())
         put("engageAngleDeg", engageAngleDeg.toDouble())
+        put("csGameFeedback", csGameFeedback)
+        put("csFeedbackStrength", csFeedbackStrength.toDouble())
+        put("csGameDelayMs", csGameDelayMs)
+        put("csDecayEnabled", csDecayEnabled)
+        put("csCentreThreshold", csCentreThreshold.toDouble())
+        put("csDecayDelayMs", csDecayDelayMs)
+        put("csDecayRate", csDecayRate.toDouble())
+        put("csDecayCurve", csDecayCurve.toDouble())
+        put("csAssistFloor", csAssistFloor.toDouble())
+        put("csAssistDecayRate", csAssistDecayRate.toDouble())
+        put("csRegrabMs", csRegrabMs)
+        put("csTapSmart", csTapSmart)
+        put("csTapGapMs", csTapGapMs)
+        put("csTapLevel", csTapLevel.toDouble())
+        put("csAttackRate", csAttackRate.toDouble())
+        put("csReleaseRate", csReleaseRate.toDouble())
+        put("csOverGuard", csOverGuard.toDouble())
+        put("csNeedGain", csNeedGain.toDouble())
+        put("csLookaheadMs", csLookaheadMs)
+        put("csTransitionMs", csTransitionMs)
+        put("csFullStickOverride", csFullStickOverride)
     }
 
     companion object {
@@ -53,6 +98,8 @@ data class AssistTuning(
         const val DEFAULT_KP = 0.6f
         const val DEFAULT_KD = 0.08f
         const val DEFAULT_ENGAGE_DEG = 6f
+        const val DEFAULT_CS_FEEDBACK = 0.5f
+        const val DEFAULT_CS_DELAY_MS = 16
 
         const val MIN_PORT = 1024
         const val MAX_PORT = 65535
@@ -64,6 +111,9 @@ data class AssistTuning(
             port in MIN_PORT..MAX_PORT && port !in RESERVED_PORT_FIRST..RESERVED_PORT_LAST
 
         private fun finiteOr(v: Double, fallback: Double): Double = if (v.isFinite()) v else fallback
+
+        private fun f(obj: JSONObject, key: String, def: Float, lo: Float, hi: Float): Float =
+            finiteOr(obj.optDouble(key, def.toDouble()), def.toDouble()).toFloat().coerceIn(lo, hi)
 
         fun fromJson(obj: JSONObject): AssistTuning {
             val port = obj.optInt("telemetryPort", DEFAULT_PORT)
@@ -89,7 +139,29 @@ data class AssistTuning(
                 kd = finiteOr(obj.optDouble("kd", DEFAULT_KD.toDouble()), DEFAULT_KD.toDouble())
                     .toFloat().coerceIn(0f, 0.5f),
                 engageAngleDeg = finiteOr(obj.optDouble("engageAngleDeg", DEFAULT_ENGAGE_DEG.toDouble()), DEFAULT_ENGAGE_DEG.toDouble())
-                    .toFloat().coerceIn(3f, 12f)
+                    .toFloat().coerceIn(3f, 12f),
+                csGameFeedback = obj.optBoolean("csGameFeedback", true),
+                csFeedbackStrength = finiteOr(obj.optDouble("csFeedbackStrength", DEFAULT_CS_FEEDBACK.toDouble()), DEFAULT_CS_FEEDBACK.toDouble())
+                    .toFloat().coerceIn(0f, 1f),
+                csGameDelayMs = obj.optInt("csGameDelayMs", DEFAULT_CS_DELAY_MS).coerceIn(0, 80),
+                csDecayEnabled = obj.optBoolean("csDecayEnabled", true),
+                csCentreThreshold = f(obj, "csCentreThreshold", 0.12f, 0.02f, 0.40f),
+                csDecayDelayMs = obj.optInt("csDecayDelayMs", 250).coerceIn(0, 1500),
+                csDecayRate = f(obj, "csDecayRate", 1.5f, 0.1f, 6f),
+                csDecayCurve = f(obj, "csDecayCurve", 0.5f, 0f, 1f),
+                csAssistFloor = f(obj, "csAssistFloor", 0.35f, 0f, 1f),
+                csAssistDecayRate = f(obj, "csAssistDecayRate", 0.8f, 0.1f, 4f),
+                csRegrabMs = obj.optInt("csRegrabMs", 80).coerceIn(0, 300),
+                csTapSmart = obj.optBoolean("csTapSmart", true),
+                csTapGapMs = obj.optInt("csTapGapMs", 180).coerceIn(0, 400),
+                csTapLevel = f(obj, "csTapLevel", 0.75f, 0f, 1f),
+                csAttackRate = f(obj, "csAttackRate", 18f, 2f, 60f),
+                csReleaseRate = f(obj, "csReleaseRate", 6f, 1f, 20f),
+                csOverGuard = f(obj, "csOverGuard", 0.7f, 0f, 1f),
+                csNeedGain = f(obj, "csNeedGain", 1.4f, 0.5f, 3f),
+                csLookaheadMs = obj.optInt("csLookaheadMs", 200).coerceIn(0, 500),
+                csTransitionMs = obj.optInt("csTransitionMs", 180).coerceIn(50, 500),
+                csFullStickOverride = obj.optBoolean("csFullStickOverride", false)
             )
         }
     }

@@ -142,6 +142,11 @@ class AssistController {
     // Adaptive loop monitor state
     private var prevErr = 0f
 
+    /** Counter-steer only: hands-off hold-then-self-centre behaviour (readable for the log). */
+    val csIdle = CsIdleDecay()
+    /** Counter-steer only: tap -> steady lock, and the over-input guard (readable for the log). */
+    val csIntent = CsIntent()
+
     /** [startOutput]: where the previous steering was, so the first ticks ease to the stick. */
     fun reset(startOutput: Float = 0f) {
         output = if (startOutput.isFinite()) startOutput.coerceIn(-1f, 1f) else 0f
@@ -160,6 +165,8 @@ class AssistController {
         stickSmooth = 0f; transHold = 0f
         transCommit = 0f; transCommitT = 0f
         prevErr = 0f; oscScore = 0f; lagScore = 0f
+        csIdle.reset()
+        csIntent.reset()
     }
 
     /** Immediately zeroes the latched target drift angle (e.g. when Snap button is pressed). */
@@ -278,6 +285,9 @@ class AssistController {
         } else if (abs(stick) < DEFLECT_REARM) {
             deflectArmed = true
         }
+        // Counter-steer only is additive (your stick + the assist's catch), so full lock or a flick is not a
+        // request to drop the assist: that cut it to 21 % exactly at full counter-lock in your log.
+        if (tuning.assistStyle == AssistStyle.COUNTERSTEER_ONLY && !tuning.csFullStickOverride) trigger = false
         if (trigger) {
             ovr = OVERRIDE_A
             ovrHold = OVERRIDE_HOLD_S
@@ -286,6 +296,14 @@ class AssistController {
         } else if (ovr < 1f) {
             ovr = (ovr + dt * (1f - OVERRIDE_A) / OVERRIDE_RECOVER_S).coerceAtMost(1f)
         }
+
+        // Counter-steer only: stick part after the hands-off idle decay (see CsIdleDecay).
+        val isCs = tuning.assistStyle == AssistStyle.COUNTERSTEER_ONLY
+        val sBase = if (isCs) {
+            // Smart taps replace the generic StickShaper here; the intent also decides "let go" for idle decay.
+            val intent = if (tuning.csTapSmart) csIntent.process(stick, dt, tuning) else { csIntent.process(stick, dt, tuning); s } // keeps the full-stick timer live for the guard
+            csIdle.process(intent, intent, latched && valid, dt, tuning).coerceIn(-lock, lock)
+        } else s
 
         val strength = if (tuning.assistStrength.isFinite()) tuning.assistStrength.coerceIn(0f, 1f) else 0f
         val aEff = (a * ovr * strength).coerceIn(0f, 1f)
@@ -382,7 +400,7 @@ class AssistController {
 
         // ---- control law with full telemetry fusion & anti-fishtail ----
         val uRaw: Float = if (!betaInit) {
-            s
+            sBase
         } else when (tuning.assistStyle) {
             AssistStyle.ANGLE_HOLD -> {
                 val fusedRate = betaDot - YAW_DAMP_BLEND * heldAngVelY
@@ -417,13 +435,13 @@ class AssistController {
                 }
             }
             AssistStyle.COUNTERSTEER_ONLY ->
-                s + (tuning.kff * adaptGain) * beta
+                sBase + (tuning.kff * adaptGain) * beta * csIdle.assistScale
         }
 
-        val uClamped = (if (uRaw.isFinite()) uRaw else s).coerceIn(-lock, lock)
+        val uClamped = (if (uRaw.isFinite()) uRaw else sBase).coerceIn(-lock, lock)
         if (!betaInit) {
             uInit = false
-            uLp = s
+            uLp = sBase
         } else if (!uInit) {
             uLp = uClamped
             uInit = true
@@ -442,12 +460,15 @@ class AssistController {
         }
 
         // ---- blend, then slew while assist is or was just active ----
-        val blended = if (steerWeight <= 0f) s else ((1f - steerWeight) * s + steerWeight * uLp).coerceIn(-lock, lock)
-        var y = blended
+        val blended = if (steerWeight <= 0f) sBase else ((1f - steerWeight) * sBase + steerWeight * uLp).coerceIn(-lock, lock)
+        var y = if (isCs && betaInit) {
+            csIntent.guard(blended, beta, betaDot, latched && valid, dt, tuning).coerceIn(-lock, lock)
+        } else blended
         if (aEff > 1e-4f || lagging) {
             val maxStep = SLEW_PER_SEC * dt
-            y = output + (blended - output).coerceIn(-maxStep, maxStep)
-            lagging = abs(y - blended) > 1e-6f
+            val goal = y
+            y = output + (goal - output).coerceIn(-maxStep, maxStep)
+            lagging = abs(y - goal) > 1e-6f
         }
         output = y
         return y

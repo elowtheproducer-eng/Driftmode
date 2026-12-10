@@ -1,5 +1,6 @@
 package com.driftmode.assist
 
+import com.driftmode.settings.DriftTuning
 import com.driftmode.telemetry.ForzaTelemetry
 import java.io.BufferedWriter
 import java.io.File
@@ -18,13 +19,32 @@ import java.util.Locale
 class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
     companion object {
         const val CAPACITY = 4096 // rows, power of two
-        const val COLS = 40       // float columns (time is stored separately)
+        const val COLS = 97       // float columns (time is stored separately)
+        const val G = 9.80665f
+        /** Horizontal g above this on one packet is flagged as a likely wall / car contact. */
+        const val IMPACT_G = 3.0f
         const val HEADER =
             "time_ms,raw_stick,shaped_stick,assist_out,a,beta_rad,beta_dot_rad_s,speed_ms,vx,vz," +
                 "angvel_y,steer,accel,brake,handbrake,gear,slip_fl,slip_fr,slip_rl,slip_rr,car_ordinal," +
                 "assist_mode,buttons_mask,pad_lx,pad_ly,pad_rx,pad_ry,pad_lt,pad_rt,snap_event," +
                 "target_beta_rad,engagement,latched,fresh,pkt_age_ms,adapt_gain,adapt_damp," +
-                "osc_score,lag_score,xbox_steer_out,sent_to_xbox"
+                "osc_score,lag_score,xbox_steer_out,sent_to_xbox," +
+                // v2: game state + g-forces (car-local, in g) + in-game steering position
+                "race_on,g_lat,g_vert,g_long,g_horiz,impact,game_steer_norm," +
+                // v2: the settings in force on this row; settings_changed = 1 on the first row after a change
+                "assist_style,strength,smoothness,kff,kp,kd,engage_deg,max_angle_deg,max_lock," +
+                "stick_deadzone,output_scale,output_gamma,output_inner_dz,settings_seq,settings_changed," +
+                // v3 (section 2): in-game steering feedback state + its settings
+                "gs_deadzone,gs_gain,gs_conf,gs_trim,gs_wanted_at_pkt,gs_alive," +
+                "cs_set_feedback,cs_set_fb_strength,cs_set_delay_ms," +
+                // v4 (section 3): idle decay state + its settings
+                "cs_idle_state,cs_residual,cs_assist_scale," +
+                "cs_set_decay_on,cs_set_centre_thr,cs_set_decay_delay_ms,cs_set_decay_rate,cs_set_decay_curve," +
+                "cs_set_assist_floor,cs_set_assist_decay_rate,cs_set_regrab_ms," +
+                // v5 (section 4): smart taps + over-input guard
+                "cs_intent,cs_tap_holding,cs_guard_cap,cs_guard_active,raw_deadzoned_stick," +
+                "cs_set_tap_smart,cs_set_tap_gap_ms,cs_set_tap_level,cs_set_attack,cs_set_release," +
+                "cs_set_over_guard,cs_set_need_gain,cs_set_lookahead_ms,cs_set_transition_ms,cs_set_fullstick_override"
     }
 
     private val times = LongArray(CAPACITY)
@@ -154,7 +174,14 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
         oscScore: Float = 0f,
         lagScore: Float = 0f,
         xboxSteerOut: Float = assistOut,
-        sentToXbox: Int = 0
+        sentToXbox: Int = 0,
+        tuning: DriftTuning? = null,
+        settingsSeq: Int = 0,
+        settingsChanged: Int = 0,
+        steerModel: GameSteerModel? = null,
+        idle: CsIdleDecay? = null,
+        intent: CsIntent? = null,
+        deadzonedStick: Float = 0f
     ) {
         if (!active) return
         val h = head
@@ -210,6 +237,102 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
         d[o + 37] = lagScore
         d[o + 38] = xboxSteerOut
         d[o + 39] = sentToXbox.toFloat()
+        if (t != null) {
+            d[o + 40] = t.raceOn.toFloat()
+            val gx = t.accX / G
+            val gy = t.accY / G
+            val gz = t.accZ / G
+            d[o + 41] = gx
+            d[o + 42] = gy
+            d[o + 43] = gz
+            val gh = kotlin.math.sqrt(gx * gx + gz * gz)
+            d[o + 44] = gh
+            d[o + 45] = if (gh.isFinite() && gh > IMPACT_G) 1f else 0f
+            d[o + 46] = t.steer.coerceIn(-127, 127) / 127f
+        } else {
+            for (i in 40..46) d[o + i] = 0f
+        }
+        if (tuning != null) {
+            val at = tuning.assist
+            d[o + 47] = at.assistStyle.ordinal.toFloat()
+            d[o + 48] = at.assistStrength
+            d[o + 49] = at.smoothness
+            d[o + 50] = at.kff
+            d[o + 51] = at.kp
+            d[o + 52] = at.kd
+            d[o + 53] = at.engageAngleDeg
+            d[o + 54] = at.maxDriftAngleDeg
+            d[o + 55] = tuning.maxLock
+            d[o + 56] = tuning.stickDeadzone
+            d[o + 57] = tuning.outputScale
+            d[o + 58] = tuning.outputCurveGamma
+            d[o + 59] = tuning.outputInnerDeadzone
+        } else {
+            for (i in 47..59) d[o + i] = -1f
+        }
+        d[o + 60] = settingsSeq.toFloat()
+        d[o + 61] = settingsChanged.toFloat()
+        if (steerModel != null) {
+            d[o + 62] = steerModel.deadzone
+            d[o + 63] = steerModel.gain
+            d[o + 64] = steerModel.confidence
+            d[o + 65] = steerModel.trim
+            d[o + 66] = steerModel.wantedAtPacket
+            d[o + 67] = if (steerModel.steerTelemetryAlive) 1f else 0f
+        } else {
+            for (i in 62..67) d[o + i] = 0f
+        }
+        if (tuning != null) {
+            d[o + 68] = if (tuning.assist.csGameFeedback) 1f else 0f
+            d[o + 69] = tuning.assist.csFeedbackStrength
+            d[o + 70] = tuning.assist.csGameDelayMs.toFloat()
+        } else {
+            for (i in 68..70) d[o + i] = -1f
+        }
+        if (idle != null) {
+            d[o + 71] = idle.state.toFloat()
+            d[o + 72] = idle.residual
+            d[o + 73] = idle.assistScale
+        } else {
+            d[o + 71] = 0f; d[o + 72] = 0f; d[o + 73] = 1f
+        }
+        if (tuning != null) {
+            val at = tuning.assist
+            d[o + 74] = if (at.csDecayEnabled) 1f else 0f
+            d[o + 75] = at.csCentreThreshold
+            d[o + 76] = at.csDecayDelayMs.toFloat()
+            d[o + 77] = at.csDecayRate
+            d[o + 78] = at.csDecayCurve
+            d[o + 79] = at.csAssistFloor
+            d[o + 80] = at.csAssistDecayRate
+            d[o + 81] = at.csRegrabMs.toFloat()
+        } else {
+            for (i in 74..81) d[o + i] = -1f
+        }
+        if (intent != null) {
+            d[o + 82] = intent.intent
+            d[o + 83] = if (intent.tapHolding) 1f else 0f
+            d[o + 84] = intent.cap
+            d[o + 85] = if (intent.guardActive) 1f else 0f
+        } else {
+            d[o + 82] = 0f; d[o + 83] = 0f; d[o + 84] = 1f; d[o + 85] = 0f
+        }
+        d[o + 86] = deadzonedStick
+        if (tuning != null) {
+            val at = tuning.assist
+            d[o + 87] = if (at.csTapSmart) 1f else 0f
+            d[o + 88] = at.csTapGapMs.toFloat()
+            d[o + 89] = at.csTapLevel
+            d[o + 90] = at.csAttackRate
+            d[o + 91] = at.csReleaseRate
+            d[o + 92] = at.csOverGuard
+            d[o + 93] = at.csNeedGain
+            d[o + 94] = at.csLookaheadMs.toFloat()
+            d[o + 95] = at.csTransitionMs.toFloat()
+            d[o + 96] = if (at.csFullStickOverride) 1f else 0f
+        } else {
+            for (i in 87..96) d[o + i] = -1f
+        }
         head = h + 1 // publish the row
     }
 
@@ -317,7 +440,10 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
             val v = data[o + i]
             when {
                 !v.isFinite() -> sb.append('0')
-                i in 10..14 || i == 19 || i == 20 || i == 21 || i == 28 || i == 31 || i == 32 || i == 39 ->
+                i in 10..14 || i == 19 || i == 20 || i == 21 || i == 28 || i == 31 || i == 32 || i == 39 ||
+                    i == 40 || i == 45 || i == 47 || i == 60 || i == 61 || i == 67 || i == 68 || i == 70 ||
+                    i == 71 || i == 74 || i == 76 || i == 81 ||
+                    i == 83 || i == 85 || i == 87 || i == 88 || i in 94..96 ->
                     sb.append(v.toInt())
                 else -> sb.append(String.format(Locale.US, "%.5f", v))
             }

@@ -228,6 +228,85 @@ internal fun AssistSettingsSection(
             onChange { it.copy(engageAngleDeg = v) }
         }
 
+        if (assist.assistStyle == AssistStyle.COUNTERSTEER_ONLY) {
+            Text("Counter-steer: in-game steering feedback", color = Muted, fontSize = 12.sp)
+            SettingToggle("Use game steering position", assist.csGameFeedback, enabled) { v ->
+                onChange { it.copy(csGameFeedback = v) }
+            }
+            if (assist.csGameFeedback) {
+                SettingSlider("Feedback correction", "${(assist.csFeedbackStrength * 100).roundToInt()}%", assist.csFeedbackStrength, 0f..1f, enabled) { v ->
+                    onChange { it.copy(csFeedbackStrength = v) }
+                }
+                SettingSlider("Game steer delay", "${assist.csGameDelayMs} ms", assist.csGameDelayMs.toFloat(), 0f..80f, enabled) { v ->
+                    onChange { it.copy(csGameDelayMs = v.roundToInt()) }
+                }
+            }
+
+            Text("Counter-steer: hands-off self-centring", color = Muted, fontSize = 12.sp)
+            SettingToggle("Idle decay (stick centred)", assist.csDecayEnabled, enabled) { v ->
+                onChange { it.copy(csDecayEnabled = v) }
+            }
+            if (assist.csDecayEnabled) {
+                SettingSlider("Centre threshold", "${(assist.csCentreThreshold * 100).roundToInt()}%", assist.csCentreThreshold, 0.02f..0.40f, enabled) { v ->
+                    onChange { it.copy(csCentreThreshold = v) }
+                }
+                SettingSlider("Hold before centring", "${assist.csDecayDelayMs} ms", assist.csDecayDelayMs.toFloat(), 0f..1500f, enabled) { v ->
+                    onChange { it.copy(csDecayDelayMs = v.roundToInt()) }
+                }
+                SettingSlider("Self-centre speed", String.format("%.2f /s", assist.csDecayRate), assist.csDecayRate, 0.1f..6f, enabled) { v ->
+                    onChange { it.copy(csDecayRate = v) }
+                }
+                SettingSlider("Centring curve", if (assist.csDecayCurve < 0.05f) "Linear" else "${(assist.csDecayCurve * 100).roundToInt()}% soft", assist.csDecayCurve, 0f..1f, enabled) { v ->
+                    onChange { it.copy(csDecayCurve = v) }
+                }
+                SettingSlider("Assist kept hands-off", "${(assist.csAssistFloor * 100).roundToInt()}%", assist.csAssistFloor, 0f..1f, enabled) { v ->
+                    onChange { it.copy(csAssistFloor = v) }
+                }
+                SettingSlider("Assist fade speed", String.format("%.2f /s", assist.csAssistDecayRate), assist.csAssistDecayRate, 0.1f..4f, enabled) { v ->
+                    onChange { it.copy(csAssistDecayRate = v) }
+                }
+                SettingSlider("Re-grab blend", "${assist.csRegrabMs} ms", assist.csRegrabMs.toFloat(), 0f..300f, enabled) { v ->
+                    onChange { it.copy(csRegrabMs = v.roundToInt()) }
+                }
+            }
+
+            Text("Counter-steer: taps & over-input", color = Muted, fontSize = 12.sp)
+            SettingToggle("Smart taps (taps -> steady lock)", assist.csTapSmart, enabled) { v ->
+                onChange { it.copy(csTapSmart = v) }
+            }
+            if (assist.csTapSmart) {
+                SettingSlider("Tap gap", "${assist.csTapGapMs} ms", assist.csTapGapMs.toFloat(), 0f..400f, enabled) { v ->
+                    onChange { it.copy(csTapGapMs = v.roundToInt()) }
+                }
+                SettingSlider("Tap level", "${(assist.csTapLevel * 100).roundToInt()}% of peak", assist.csTapLevel, 0f..1f, enabled) { v ->
+                    onChange { it.copy(csTapLevel = v) }
+                }
+                SettingSlider("Push response", String.format("%.0f /s", assist.csAttackRate), assist.csAttackRate, 2f..60f, enabled) { v ->
+                    onChange { it.copy(csAttackRate = v) }
+                }
+                SettingSlider("Lift response", String.format("%.1f /s", assist.csReleaseRate), assist.csReleaseRate, 1f..20f, enabled) { v ->
+                    onChange { it.copy(csReleaseRate = v) }
+                }
+            }
+            SettingSlider("Over-input guard", "${(assist.csOverGuard * 100).roundToInt()}%", assist.csOverGuard, 0f..1f, enabled) { v ->
+                onChange { it.copy(csOverGuard = v) }
+            }
+            if (assist.csOverGuard > 0f) {
+                SettingSlider("Counter-steer needed / rad", String.format("%.2f", assist.csNeedGain), assist.csNeedGain, 0.5f..3f, enabled) { v ->
+                    onChange { it.copy(csNeedGain = v) }
+                }
+                SettingSlider("Guard look-ahead", "${assist.csLookaheadMs} ms", assist.csLookaheadMs.toFloat(), 0f..500f, enabled) { v ->
+                    onChange { it.copy(csLookaheadMs = v.roundToInt()) }
+                }
+                SettingSlider("Switchback hold", "${assist.csTransitionMs} ms", assist.csTransitionMs.toFloat(), 50f..500f, enabled) { v ->
+                    onChange { it.copy(csTransitionMs = v.roundToInt()) }
+                }
+            }
+            SettingToggle("Full stick pulls assist back (old)", assist.csFullStickOverride, enabled) { v ->
+                onChange { it.copy(csFullStickOverride = v) }
+            }
+        }
+
         // Telemetry port
         val typedPort = portText.toIntOrNull()
         val portProblem: String? = when {

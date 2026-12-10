@@ -51,6 +51,13 @@ class AssistController {
         const val TRANSITION_HOLD_S = 0.16f
         const val TRANSITION_BETA_RAD = 0.175f    // ~10 deg: near straight, allow immediate cross-over
         const val CS_COMPLEMENT_GAIN = 0.42f      // how much smoothed countersteer complements closed-loop
+        const val TRANSITION_COMMIT_S = 1.6f      // how long a deliberate switchback keeps its new side committed
+        const val DEEPEN_RATE_PER_S = 1.2f        // fraction of the gap to max angle closed per second at full stick
+
+        // Loop-delay compensation: the output reaches the game roughly this long after the packet it was
+        // computed from, so steer against where the slide will be, not where it was.
+        const val LEAD_S = 0.06f
+        const val LEAD_MAX_RAD = 0.30f
 
         // Power / traction feedforward & adaptive bounds
         const val POWER_FF_GAIN = 0.25f
@@ -129,6 +136,8 @@ class AssistController {
     private var lagging = false
     private var stickSmooth = 0f
     private var transHold = 0f
+    private var transCommit = 0f      // +1 / -1: side a deliberate switchback is heading to, 0 = none
+    private var transCommitT = 0f
 
     // Adaptive loop monitor state
     private var prevErr = 0f
@@ -149,6 +158,7 @@ class AssistController {
         uLp = 0f; uInit = false
         lagging = true
         stickSmooth = 0f; transHold = 0f
+        transCommit = 0f; transCommitT = 0f
         prevErr = 0f; oscScore = 0f; lagScore = 0f
     }
 
@@ -156,6 +166,7 @@ class AssistController {
     fun requestSnap() {
         targetBeta = 0f
         transHold = 0f
+        transCommit = 0f; transCommitT = 0f
     }
 
     /**
@@ -212,6 +223,13 @@ class AssistController {
         val valid = fresh && betaInit && heldRaceOn == 1 && heldSpeed > MIN_SPEED &&
             heldVz > 0f && absBeta < MAX_VALID_BETA
         val wasLatched = latched
+        if (transCommit != 0f) {
+            // Switchback handed over once the car is really on the new side, or given up after a timeout.
+            transCommitT -= dt
+            if (!valid || beta * transCommit > enter || transCommitT <= 0f) {
+                transCommit = 0f; transCommitT = 0f
+            }
+        }
         if (!valid) {
             latched = false
             dwell = 0f
@@ -224,7 +242,8 @@ class AssistController {
             } else {
                 dwell = 0f
             }
-        } else if (absBeta < exit) {
+        } else if (absBeta < exit && transCommit == 0f) {
+            // (a committed switchback passes straight through 0 deg and must stay latched)
             latched = false
             dwell = 0f
             transHold = 0f
@@ -246,7 +265,11 @@ class AssistController {
         engagement = a
 
         // ---- user override: a flick, or crossing 85% deflection, pulls the assist back for transitions ----
-        var trigger = flick
+        // A small countersteer tap on a held drift is a trim, not a request to take the wheel: the closed
+        // loop should keep working through it. Strong swings (>= TRANSITION_STICK_THRESH) still count.
+        val sideNow = if (transCommit != 0f) transCommit else if (beta >= 0f) 1f else -1f
+        val countersteerTap = latched && stick * sideNow > 0f && abs(stick) < TRANSITION_STICK_THRESH
+        var trigger = flick && !countersteerTap
         if (abs(stick) > DEFLECT_TRIGGER) {
             if (deflectArmed) {
                 trigger = true
@@ -273,7 +296,7 @@ class AssistController {
         var transitioning = false
         if (tuning.assistStyle == AssistStyle.ANGLE_HOLD && valid) {
             if (latched) {
-                val driftSign = if (beta >= 0f) 1f else -1f
+                val driftSign = if (transCommit != 0f) transCommit else if (beta >= 0f) 1f else -1f
                 // Ensure target stays on the active drift side unless transitioning
                 if (targetBeta * driftSign < 0f && transHold <= TRANSITION_HOLD_S) {
                     targetBeta = beta.coerceIn(-betaMax, betaMax)
@@ -282,10 +305,11 @@ class AssistController {
                 if (stickSigned < -0.05f) {
                     // Steering INTO the corner: raw-deepen target angle from current angle toward betaMax
                     transHold = 0f
-                    val baseMag = max(abs(targetBeta), absBeta).coerceIn(enter, betaMax)
-                    val rawMag = (baseMag + (betaMax - baseMag) * abs(stickSmooth)).coerceIn(enter, betaMax)
-                    val desired = driftSign * rawMag
-                    targetBeta += alpha(dt, 10f) * (desired - targetBeta)
+                    // Deepen at a bounded rate: the old per-tick ratchet reached max angle within ~0.3 s of any
+                    // held stick and then asked the car for an angle it could not hold hands-off.
+                    val curMag = abs(targetBeta).coerceIn(enter, betaMax)
+                    val step = (DEEPEN_RATE_PER_S * abs(stickSmooth) * dt).coerceIn(0f, 1f)
+                    targetBeta = driftSign * (curMag + (betaMax - curMag) * step).coerceIn(enter, betaMax)
                 } else if (stickSigned > 0.05f) {
                     // Countersteering (tap-tap-tap or hold)
                     if (abs(stick) >= TRANSITION_STICK_THRESH || absBeta < TRANSITION_BETA_RAD) {
@@ -296,8 +320,11 @@ class AssistController {
                     if (transHold > TRANSITION_HOLD_S) {
                         // Sustained strong opposite hold -> deliberate switchback transition across 0°
                         transitioning = true
-                        val desired = -driftSign * abs(stickSmooth) * betaMax
-                        targetBeta += alpha(dt, 6f) * (desired - targetBeta)
+                        // Commit to the new side now. Without this the side flips back as beta crosses 0,
+                        // the car is "arrested" straight and the switchback never completes.
+                        transCommit = -driftSign
+                        transCommitT = TRANSITION_COMMIT_S
+                        targetBeta = transCommit * abs(targetBeta).coerceIn(enter, betaMax)
                     } else {
                         // Normal / tap-tap-tap countersteer: gently trim targetBeta shallower without spiraling to 0°
                         val curMag = abs(targetBeta).coerceIn(enter, betaMax)
@@ -366,16 +393,18 @@ class AssistController {
                 val hbScale = if (heldHandBrake > 0.15f) 0.35f else 1f
 
                 // Anti-straightening boost: if car is snapping back toward 0° unexpectedly, damp harder
-                val straighteningFast = latched && !transitioning && (beta * fusedRate < -0.15f)
+                val switching = transitioning || transCommit != 0f
+                val straighteningFast = latched && !switching && (beta * fusedRate < -0.15f)
                 val dampMult = if (straighteningFast) adaptDamp * 1.65f else adaptDamp
 
-                var baseCmd = (tuning.kff * beta +
-                    (tuning.kp * adaptGain) * (beta - targetBeta) +
+                val betaAhead = beta + (betaDot * LEAD_S).coerceIn(-LEAD_MAX_RAD, LEAD_MAX_RAD)
+                var baseCmd = (tuning.kff * betaAhead +
+                    (tuning.kp * adaptGain) * (betaAhead - targetBeta) +
                     (tuning.kd * dampMult) * fusedRate +
                     powerFf) * hbScale + csComplement
 
                 // Zero-crossing yaw arrest: near 0° with high yaw/slip rate and no transition hold, settle straight
-                if (absBeta < 0.14f && !transitioning && abs(stickSmooth) < 0.25f && abs(fusedRate) > 0.45f) {
+                if (absBeta < 0.14f && !switching && abs(stickSmooth) < 0.25f && abs(fusedRate) > 0.45f) {
                     val arrest = -sign(fusedRate) * min(0.40f, 0.30f * abs(fusedRate))
                     baseCmd += arrest
                 }

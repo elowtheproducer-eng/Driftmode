@@ -81,7 +81,11 @@ class StickShaper {
         prevX = xin
 
         val flick = abs(vel) > FLICK_VEL && abs(xin - output) > FLICK_MIN_DELTA
-        flickThisTick = flick
+        // Letting go of the stick (springing back toward centre on the same side) is not a deliberate
+        // flick: it still bypasses the filter so release is quick, but it must not trigger the assist's
+        // user override, which would drop assist authority right when a hands-off drift needs holding.
+        val releasing = abs(xin) < abs(output) && xin * output >= 0f
+        flickThisTick = flick && !releasing
         if (flick) bypassLeft = BYPASS_S
 
         if (bypassLeft > 0f) {

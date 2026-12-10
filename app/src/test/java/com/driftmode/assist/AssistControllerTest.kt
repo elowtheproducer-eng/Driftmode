@@ -162,14 +162,14 @@ class AssistControllerTest {
     fun counterSteerOnly_signFollowsTheSlideDirection() {
         // travelling left of the nose (beta < 0): counter-steer left (negative)
         run {
-            val r = Rig(counterSteerOnly())
+            val r = Rig(counterSteerOnly().copy(csDecayEnabled = false)) // hands-off fade is retuned to 10 %, test the sign only
             r.slide(-20f)
             r.run(800, stick = 0f)
             assertTrue("expected negative output, got ${r.out}", r.out < -0.1f)
         }
         // travelling right of the nose (beta > 0): counter-steer right (positive)
         run {
-            val r = Rig(counterSteerOnly())
+            val r = Rig(counterSteerOnly().copy(csDecayEnabled = false))
             r.slide(20f)
             r.run(800, stick = 0f)
             assertTrue("expected positive output, got ${r.out}", r.out > 0.1f)
@@ -300,7 +300,7 @@ class AssistControllerTest {
     fun maxLockLimitsTheAssistOutput() {
         val c = AssistController().also { it.reset(0f) }
         val t = ForzaTelemetry()
-        val tun = AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = 1f, kff = 3f, csCatchBase = 1f)
+        val tun = AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = 1f, kff = 3f, csCatchBase = 1f, csDecayEnabled = false)
         var now = 1_000_000_000L
         var out = 0f
         val b = Math.toRadians(50.0)

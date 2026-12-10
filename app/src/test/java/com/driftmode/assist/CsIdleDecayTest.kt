@@ -37,7 +37,7 @@ class CsIdleDecayTest {
         val before = d.stickTerm
         val after = d.process(0.2f, 0.2f, true, dt, t) // grab again, smaller, same side
         assertEquals(3, d.state)
-        assertEquals(before, after, 0.06f) // one 4 ms re-grab step, not a jump to 0.2
+        assertEquals(before, after, 0.1f) // one 4 ms re-grab step (default 60 ms fade = 0.067), not a jump to 0.2 (0.3)
         repeat(100) { d.process(0.2f, 0.2f, true, dt, t) }
         assertEquals(0, d.state)
         assertEquals(0.2f, d.stickTerm, 1e-4f)

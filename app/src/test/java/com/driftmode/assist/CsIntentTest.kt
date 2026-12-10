@@ -62,4 +62,24 @@ class CsIntentTest {
         repeat(20) { u = c.guard(0.9f, 0.5f, -2f, true, dt, t) }
         assertEquals(0.9f, u, 1e-6f)
     }
+
+    @Test
+    fun catchGateStaysLowInASteadyDriftAndOpensWhenTheSlideGrows() {
+        val c = CsIntent()
+        repeat(500) { c.catchGate(0.30f, 0f, true, 0.004f, t) }   // steady ~17 deg
+        assertEquals(t.csCatchBase, c.catchGate, 1e-3f)
+        repeat(20) { c.catchGate(0.35f, 0.9f, true, 0.004f, t) }  // slip angle opening fast
+        org.junit.Assert.assertTrue(c.catchGate > 0.9f)
+        repeat(1000) { c.catchGate(0.30f, 0f, true, 0.004f, t) }  // settles back
+        assertEquals(t.csCatchBase, c.catchGate, 1e-2f)
+    }
+
+    @Test
+    fun stickEasedToSmallValueIsFollowedDownNotHeld() {
+        val c = CsIntent()
+        repeat(50) { c.process(0.8f, dt, t) }
+        repeat(60) { c.process(0.12f, dt, t) }   // eased to a small deliberate input, above the centre zone
+        assertEquals(0.12f, c.intent, 0.01f)
+        assertTrue(!c.tapHolding)
+    }
 }

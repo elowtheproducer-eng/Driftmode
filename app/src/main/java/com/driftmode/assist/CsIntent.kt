@@ -25,7 +25,9 @@ import kotlin.math.min
  */
 class CsIntent {
     companion object {
-        const val CENTRE = 0.15f          // below this the stick is "between taps"
+        const val CENTRE_MARGIN = 0.04f   // between-taps zone sits this far above the idle-decay threshold
+        const val MIN_CENTRE = 0.08f
+        const val TAP_SETTLE = 0.5f       // share of the lift response used to settle between taps
         const val DUTY_N = 64             // ~256 ms at 250 Hz
         const val PEAK_DECAY_PER_S = 1.2f
         const val SNAP_RATE = 0.40f       // rad/s of slip angle closing that counts as snapping back
@@ -33,6 +35,12 @@ class CsIntent {
         const val CAP_DOWN_PER_S = 25f
         const val CAP_UP_PER_S = 4f
         const val TRANSITION_STICK = 0.88f
+        const val GROW_START = 0.20f      // rad/s of slip angle opening where the catch starts coming in
+        const val GROW_SPAN = 0.60f
+        const val DEEP_START = 0.50f      // ~29 deg: deep slide, full catch from here + DEEP_SPAN
+        const val DEEP_SPAN = 0.30f
+        const val GATE_UP_PER_S = 30f
+        const val GATE_DOWN_PER_S = 2.5f
     }
 
     var intent = 0f; private set
@@ -40,6 +48,8 @@ class CsIntent {
     /** Current counter-steer ceiling from the guard (1 = no limit). */
     var cap = 1f; private set
     var guardActive = false; private set
+    /** 0..1 multiplier on the assist's own counter-steer term (catch-only gate). */
+    var catchGate = 1f; private set
 
     private var peak = 0f
     private var gapT = 0f
@@ -49,7 +59,7 @@ class CsIntent {
     private var strongT = 0f
 
     fun reset() {
-        intent = 0f; tapHolding = false; cap = 1f; guardActive = false
+        intent = 0f; tapHolding = false; cap = 1f; guardActive = false; catchGate = 1f
         peak = 0f; gapT = 0f; duty.fill(0f); dutyI = 0; dutySum = 0f; strongT = 0f
     }
 
@@ -70,13 +80,16 @@ class CsIntent {
         val release = t.csReleaseRate.coerceIn(0.5f, 30f) * dt
         peak = max(a, peak - PEAK_DECAY_PER_S * dt)
 
-        val opposite = intent != 0f && x * intent < 0f && a > CENTRE
+        // "between taps" uses the same centre as idle decay (+ margin), so a stick eased to a small
+        // value is followed down instead of being held as a tap gap and then stranded.
+        val centre = max(t.csCentreThreshold.coerceIn(0.02f, 0.4f) + CENTRE_MARGIN, MIN_CENTRE)
+        val opposite = intent != 0f && x * intent < 0f && a > centre
         if (opposite || a >= abs(intent)) {
             // pushing (or reversing): follow quickly, only the very edge of a spike is rounded
             intent += (x - intent).coerceIn(-attack, attack)
             if (opposite) peak = a
             gapT = 0f; tapHolding = false
-        } else if (a >= CENTRE) {
+        } else if (a >= centre) {
             // partial lift: you meant less, follow down without hold
             intent += (x - intent).coerceIn(-release, release)
             gapT = 0f; tapHolding = false
@@ -89,7 +102,7 @@ class CsIntent {
                 val lvl = t.csTapLevel.coerceIn(0f, 1f)
                 val target = min(abs(intent), lvl * peak + (1f - lvl) * dutyMean)
                 val side = if (intent >= 0f) 1f else -1f
-                intent += (side * target - intent).coerceIn(-release * 0.25f, release * 0.25f)
+                intent += (side * target - intent).coerceIn(-release * TAP_SETTLE, release * TAP_SETTLE)
             } else {
                 // no more taps: hand over to idle decay (it remembers the last 100 ms)
                 tapHolding = false
@@ -98,6 +111,28 @@ class CsIntent {
             }
         }
         return intent
+    }
+
+    /**
+     * Catch-only gate for the assist's own counter-steer (kff x beta). A stable drift gets only
+     * [AssistTuning.csCatchBase] of it; the full term comes in when the slide is growing
+     * (slip angle opening) or already deep. Returns the 0..1 multiplier.
+     */
+    fun catchGate(beta: Float, betaDot: Float, engaged: Boolean, dtSec: Float, t: AssistTuning): Float {
+        val dt = if (dtSec.isFinite()) dtSec.coerceIn(0.0001f, 0.05f) else 0.004f
+        val base = t.csCatchBase.coerceIn(0f, 1f)
+        var danger = 0f
+        if (engaged && beta.isFinite() && betaDot.isFinite()) {
+            val sgn = if (beta >= 0f) 1f else -1f
+            val sens = t.csCatchSens.coerceIn(0.5f, 3f)
+            val growing = ((betaDot * sgn - GROW_START / sens) / GROW_SPAN).coerceIn(0f, 1f)
+            val deep = ((abs(beta) - DEEP_START / sens) / DEEP_SPAN).coerceIn(0f, 1f)
+            danger = max(growing, deep)
+        }
+        val target = base + (1f - base) * danger
+        catchGate = if (target > catchGate) min(target, catchGate + GATE_UP_PER_S * dt)
+        else max(target, catchGate - GATE_DOWN_PER_S * dt)
+        return catchGate
     }
 
     /**

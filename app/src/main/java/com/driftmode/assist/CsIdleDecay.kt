@@ -20,6 +20,7 @@ import kotlin.math.min
 class CsIdleDecay {
     companion object {
         const val HYST = 0.04f            // release at < threshold, re-grab at > threshold + HYST
+        const val REGAIN_PER_S = 6f       // assist share coming back once you take the stick again
         const val HIST = 24               // ~100 ms at 250 Hz: where the wheel was before a fast let-go
     }
 
@@ -84,25 +85,26 @@ class CsIdleDecay {
 
         when (state) {
             0 -> {
-                assistScale = toward(assistScale, 1f, 4f * dt)
+                assistScale = toward(assistScale, 1f, REGAIN_PER_S * dt)
                 stickTerm = s
             }
             1 -> {
                 timer += dt
                 if (timer * 1000f >= t.csDecayDelayMs.coerceIn(0, 3000)) state = 2
-                assistScale = toward(assistScale, 1f, 4f * dt)
+                // the assist's own counter-steer starts fading the moment you let go, not after the hold
+                assistScale = toward(assistScale, t.csAssistFloor.coerceIn(0f, 1f), t.csAssistDecayRate.coerceIn(0.05f, 12f) * dt)
                 stickTerm = residual
             }
             2 -> {
                 residual = decayToward0(residual, t.csDecayRate, t.csDecayCurve, dt)
                 val floor = t.csAssistFloor.coerceIn(0f, 1f)
-                assistScale = toward(assistScale, floor, t.csAssistDecayRate.coerceIn(0.05f, 6f) * dt)
+                assistScale = toward(assistScale, floor, t.csAssistDecayRate.coerceIn(0.05f, 12f) * dt)
                 stickTerm = residual
             }
             else -> { // 3: re-grab, the fresh stick takes over, old residual fades out quickly
                 val regrabS = t.csRegrabMs.coerceIn(0, 500) / 1000f
                 residual = if (regrabS <= 0f) 0f else toward(residual, 0f, dt / regrabS)
-                assistScale = toward(assistScale, 1f, 4f * dt)
+                assistScale = toward(assistScale, 1f, REGAIN_PER_S * dt)
                 stickTerm = if (residual * s > 0f) {
                     // same side: whichever is bigger, no double counting
                     if (abs(s) >= abs(residual)) s else residual
@@ -123,7 +125,7 @@ class CsIdleDecay {
 
     /** curve 0 = constant speed back to centre, 1 = fast at first and soft into centre. */
     private fun decayToward0(v: Float, rate: Float, curve: Float, dt: Float): Float {
-        val r = rate.coerceIn(0.05f, 8f)
+        val r = rate.coerceIn(0.05f, 10f)
         val c = curve.coerceIn(0f, 1f)
         val m = abs(v)
         val step = r * dt * ((1f - c) + c * min(1f, m / 0.3f + 0.05f))

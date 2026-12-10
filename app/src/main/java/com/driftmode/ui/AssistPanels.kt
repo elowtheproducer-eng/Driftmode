@@ -253,7 +253,7 @@ internal fun AssistSettingsSection(
                 SettingSlider("Hold before centring", "${assist.csDecayDelayMs} ms", assist.csDecayDelayMs.toFloat(), 0f..1500f, enabled) { v ->
                     onChange { it.copy(csDecayDelayMs = v.roundToInt()) }
                 }
-                SettingSlider("Self-centre speed", String.format("%.2f /s", assist.csDecayRate), assist.csDecayRate, 0.1f..6f, enabled) { v ->
+                SettingSlider("Self-centre speed", String.format("%.2f /s", assist.csDecayRate), assist.csDecayRate, 0.1f..10f, enabled) { v ->
                     onChange { it.copy(csDecayRate = v) }
                 }
                 SettingSlider("Centring curve", if (assist.csDecayCurve < 0.05f) "Linear" else "${(assist.csDecayCurve * 100).roundToInt()}% soft", assist.csDecayCurve, 0f..1f, enabled) { v ->
@@ -262,7 +262,7 @@ internal fun AssistSettingsSection(
                 SettingSlider("Assist kept hands-off", "${(assist.csAssistFloor * 100).roundToInt()}%", assist.csAssistFloor, 0f..1f, enabled) { v ->
                     onChange { it.copy(csAssistFloor = v) }
                 }
-                SettingSlider("Assist fade speed", String.format("%.2f /s", assist.csAssistDecayRate), assist.csAssistDecayRate, 0.1f..4f, enabled) { v ->
+                SettingSlider("Assist fade speed", String.format("%.2f /s", assist.csAssistDecayRate), assist.csAssistDecayRate, 0.1f..12f, enabled) { v ->
                     onChange { it.copy(csAssistDecayRate = v) }
                 }
                 SettingSlider("Re-grab blend", "${assist.csRegrabMs} ms", assist.csRegrabMs.toFloat(), 0f..300f, enabled) { v ->
@@ -287,6 +287,12 @@ internal fun AssistSettingsSection(
                 SettingSlider("Lift response", String.format("%.1f /s", assist.csReleaseRate), assist.csReleaseRate, 1f..20f, enabled) { v ->
                     onChange { it.copy(csReleaseRate = v) }
                 }
+            }
+            SettingSlider("Assist always-on share", "${(assist.csCatchBase * 100).roundToInt()}%", assist.csCatchBase, 0f..1f, enabled) { v ->
+                onChange { it.copy(csCatchBase = v) }
+            }
+            SettingSlider("Catch sensitivity", String.format("%.2f", assist.csCatchSens), assist.csCatchSens, 0.5f..3f, enabled) { v ->
+                onChange { it.copy(csCatchSens = v) }
             }
             SettingSlider("Over-input guard", "${(assist.csOverGuard * 100).roundToInt()}%", assist.csOverGuard, 0f..1f, enabled) { v ->
                 onChange { it.copy(csOverGuard = v) }

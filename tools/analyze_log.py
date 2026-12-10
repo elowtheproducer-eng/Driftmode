@@ -139,3 +139,25 @@ def game_feedback_summary(d):
 
 if __name__ == "__main__":
     main()
+
+
+def hands_off_report(path):
+    """Round 2: how fast the wheel recentres hands-off, and how much the assist term is steering."""
+    import pandas as pd
+    d = pd.read_csv(path)
+    m = d[(d.latched == 1) & (d.assist_mode == 1)]
+    h = m[m.raw_deadzoned_stick.abs() < 0.05]
+    if not len(h):
+        return
+    print("\n== Hands-off (latched, stick centred) ==")
+    print(f"mean |output| {h.assist_out.abs().mean():.2f} | mean |sent| {h.sent_to_xbox.abs().mean():.2f}")
+    if "cs_catch_gate" in h.columns:
+        print(f"catch gate mean {h.cs_catch_gate.mean():.2f}  (base {h.cs_set_catch_base.mean():.2f}); "
+              f"time gate > 0.8: {(h.cs_catch_gate > 0.8).mean() * 100:.0f}%")
+    print(f"assist scale mean {h.cs_assist_scale.mean():.2f}")
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) > 1:
+        hands_off_report(sys.argv[1])

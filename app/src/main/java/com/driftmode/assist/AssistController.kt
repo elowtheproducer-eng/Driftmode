@@ -435,7 +435,8 @@ class AssistController {
                 }
             }
             AssistStyle.COUNTERSTEER_ONLY ->
-                sBase + (tuning.kff * adaptGain) * beta * csIdle.assistScale
+                sBase + (tuning.kff * adaptGain) * beta * csIdle.assistScale *
+                    csIntent.catchGate(beta, betaDot, latched && valid, dt, tuning)
         }
 
         val uClamped = (if (uRaw.isFinite()) uRaw else sBase).coerceIn(-lock, lock)

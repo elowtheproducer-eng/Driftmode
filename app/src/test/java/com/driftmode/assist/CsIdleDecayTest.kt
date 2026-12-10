@@ -51,4 +51,26 @@ class CsIdleDecayTest {
         repeat(50) { e.process(0.5f, 0.5f, false, dt, t) }
         assertEquals(0f, e.process(0f, 0f, false, dt, t), 1e-6f)
     }
+
+    @Test
+    fun assistTermFadesFromTheMomentOfRelease() {
+        val d = CsIdleDecay()
+        val tt = AssistTuning(assistStyle = AssistStyle.COUNTERSTEER_ONLY) // new defaults
+        repeat(100) { d.process(0.6f, 0.6f, true, dt, tt) }
+        repeat(75) { d.process(0f, 0f, true, dt, tt) } // 300 ms hands-off
+        assertTrue(d.assistScale < 0.2f)               // old defaults were still ~0.9 here
+        repeat(150) { d.process(0f, 0f, true, dt, tt) } // 0.9 s hands-off: wheel is centred
+        assertEquals(0f, d.stickTerm, 1e-6f)
+    }
+
+    @Test
+    fun oldSavedPresetGetsRetunedRecentreValues() {
+        val old = org.json.JSONObject().put("csDecayDelayMs", 250).put("csDecayRate", 1.5).put("csAssistFloor", 0.35)
+        val a = AssistTuning.fromJson(old)
+        assertEquals(60, a.csDecayDelayMs)
+        assertEquals(4.0f, a.csDecayRate, 1e-6f)
+        assertEquals(0.10f, a.csAssistFloor, 1e-6f)
+        val kept = AssistTuning.fromJson(a.copy(csDecayRate = 7f).toJson())
+        assertEquals(7f, kept.csDecayRate, 1e-6f)
+    }
 }

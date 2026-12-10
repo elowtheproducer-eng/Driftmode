@@ -62,7 +62,7 @@ private class Rig(var tuning: AssistTuning = AssistTuning(mode = AssistMode.ASSI
 class AssistControllerTest {
 
     private fun counterSteerOnly(strength: Float = 1f) =
-        AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = strength)
+        AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = strength, csCatchBase = 1f)
 
     @Test
     fun staleTelemetry_fadesAssistToZeroAndOutputBecomesTheShapedStick() {
@@ -300,7 +300,7 @@ class AssistControllerTest {
     fun maxLockLimitsTheAssistOutput() {
         val c = AssistController().also { it.reset(0f) }
         val t = ForzaTelemetry()
-        val tun = AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = 1f, kff = 3f)
+        val tun = AssistTuning(mode = AssistMode.ASSIST, assistStyle = AssistStyle.COUNTERSTEER_ONLY, assistStrength = 1f, kff = 3f, csCatchBase = 1f)
         var now = 1_000_000_000L
         var out = 0f
         val b = Math.toRadians(50.0)

@@ -19,7 +19,7 @@ import java.util.Locale
 class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
     companion object {
         const val CAPACITY = 4096 // rows, power of two
-        const val COLS = 97       // float columns (time is stored separately)
+        const val COLS = 100       // float columns (time is stored separately)
         const val G = 9.80665f
         /** Horizontal g above this on one packet is flagged as a likely wall / car contact. */
         const val IMPACT_G = 3.0f
@@ -44,7 +44,9 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
                 // v5 (section 4): smart taps + over-input guard
                 "cs_intent,cs_tap_holding,cs_guard_cap,cs_guard_active,raw_deadzoned_stick," +
                 "cs_set_tap_smart,cs_set_tap_gap_ms,cs_set_tap_level,cs_set_attack,cs_set_release," +
-                "cs_set_over_guard,cs_set_need_gain,cs_set_lookahead_ms,cs_set_transition_ms,cs_set_fullstick_override"
+                "cs_set_over_guard,cs_set_need_gain,cs_set_lookahead_ms,cs_set_transition_ms,cs_set_fullstick_override," +
+                // v6 (round 2): catch-only gate
+                "cs_catch_gate,cs_set_catch_base,cs_set_catch_sens"
     }
 
     private val times = LongArray(CAPACITY)
@@ -314,6 +316,7 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
             d[o + 83] = if (intent.tapHolding) 1f else 0f
             d[o + 84] = intent.cap
             d[o + 85] = if (intent.guardActive) 1f else 0f
+            d[o + 97] = intent.catchGate
         } else {
             d[o + 82] = 0f; d[o + 83] = 0f; d[o + 84] = 1f; d[o + 85] = 0f
         }
@@ -330,8 +333,10 @@ class TelemetryLogger(private val maxFileBytes: Long = 20L * 1024L * 1024L) {
             d[o + 94] = at.csLookaheadMs.toFloat()
             d[o + 95] = at.csTransitionMs.toFloat()
             d[o + 96] = if (at.csFullStickOverride) 1f else 0f
+            d[o + 98] = at.csCatchBase
+            d[o + 99] = at.csCatchSens
         } else {
-            for (i in 87..96) d[o + i] = -1f
+            for (i in 87..96) d[o + i] = -1f; d[o + 98] = -1f; d[o + 99] = -1f
         }
         head = h + 1 // publish the row
     }

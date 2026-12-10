@@ -178,7 +178,8 @@ class AssistControllerTest {
 
     @Test
     fun counterSteerOnly_addsKffTimesBetaOnTopOfTheStick() {
-        val r = Rig(counterSteerOnly(strength = 1f))
+        // stick 0.1 is below csCentreThreshold (hands-off), so idle decay must be off to test the pure additive term
+        val r = Rig(counterSteerOnly(strength = 1f).copy(csDecayEnabled = false))
         r.slide(20f)
         r.run(2000, stick = 0.1f)
         val betaRad = Math.toRadians(20.0).toFloat()
